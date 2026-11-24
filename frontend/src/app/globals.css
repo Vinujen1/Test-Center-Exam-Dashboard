@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+/*
+ * Brand tokens -> Tailwind utilities (bg-otu-navy, text-otu-orange, ...).
+ * Sampled from the approved reference "Final Exam Student Page.png" (Phase 4).
+ * Confirm against official Ontario Tech brand guidelines before production.
+ *
+ * Contrast rules used throughout the UI (WCAG 2.2 AA):
+ *   navy on white / sky          ~13:1  body text
+ *   orange on navy               ~5:1   header accent text, timer digits
+ *   navy on orange               ~5:1   primary button label
+ *   white on orange              ~2.6:1 NEVER used for text
+ */
+@theme {
+  --color-otu-navy: #012f60;
+  --color-otu-blue: #016ccc;
+  --color-otu-orange: #fe7722;
+  --color-otu-orange-soft: #fff0e4;
+  --color-otu-sky: #f5faff;
+  --color-otu-line: #d3e2f2;
+
+  /* System font stack: no web-font download at build or run time. */
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+}
+
+/*
+ * "kiosk:" variant = a screen large enough to show the whole results page without
+ * scrolling (the kiosk display). Below this size (or when zoomed in) the page scrolls
+ * instead, so nothing is ever cut off.
+ */
+@custom-variant kiosk (@media (min-width: 1024px) and (min-height: 700px));
+
+/* The kiosk is a single fixed light theme on a managed display: no dark mode. */
+html {
+  color-scheme: light;
+}
+
+body {
+  background: var(--color-otu-sky);
+  color: var(--color-otu-navy);
+  font-family: var(--font-sans);
+}
+
+/* Respect users who ask the OS to minimise motion (the UI has almost none anyway). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

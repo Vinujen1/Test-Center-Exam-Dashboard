@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+/* Same Ontario Tech tokens as the kiosk (sampled from the approved reference). */
+@theme {
+  --color-otu-navy: #012f60;
+  --color-otu-blue: #016ccc;
+  --color-otu-orange: #fe7722;
+  --color-otu-orange-soft: #fff0e4;
+  --color-otu-sky: #f5faff;
+  --color-otu-line: #d3e2f2;
+  --color-ok: #137a3b;
+  --color-ok-soft: #e7f6ec;
+  --color-bad: #b42318;
+  --color-bad-soft: #fdecea;
+  --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  background: var(--color-otu-sky);
+  color: var(--color-otu-navy);
+  font-family: var(--font-sans);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

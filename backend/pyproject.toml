@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exam-kiosk-backend"
+version = "0.1.0"
+description = "Local FastAPI backend for the Ontario Tech Test Centre exam information kiosk"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "pydantic>=2.8,<3.0",
+    "pydantic-settings>=2.4,<3.0",
+    "openpyxl>=3.1,<4.0",
+    # openpyxl uses defusedxml automatically when installed, protecting XML parsing
+    # against entity-expansion ("billion laughs") attacks in untrusted workbooks.
+    "defusedxml>=0.7.1,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",      # required by FastAPI's TestClient
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "types-openpyxl",   # type stubs so mypy --strict can check openpyxl usage
+]
+
+[tool.setuptools.packages.find]
+include = ["app*", "devtools*"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/F: errors, I: import order, B: bugbear, UP: modern syntax, S: bandit security, N: naming
+select = ["E", "F", "I", "B", "UP", "S", "N"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]           # assert is the point of tests
+"devtools/**" = ["S311"]        # non-crypto random is fine for synthetic data
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["app", "devtools"]

@@ -1,0 +1,67 @@
+# =====================================================================
+# PRIVACY: schedule data must never enter Git.
+# Every spreadsheet/CSV anywhere in the tree is ignored, with NO exceptions.
+# Synthetic test spreadsheets are generated at test time into temp dirs.
+# =====================================================================
+*.xlsx
+*.xlsm
+*.xlsb
+*.xls
+*.csv
+*.ods
+~$*
+
+# Runtime schedule storage (incoming, published, archived versions)
+/data/
+
+# Reference material supplied by the Test Centre (contains a real name and
+# student ID, and an unverified floor diagram). Copied into the app
+# deliberately, in Phase 5, only after review.
+/Final Exam Student Page.png
+/Front UI.png
+/Shaw 3rd Floor Map.png
+/reference/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+
+# Logs (may contain request metadata)
+*.log
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+coverage/
+
+# Browser-automation screenshots/logs (may capture on-screen student data later)
+.playwright-mcp/
+playwright-report/
+test-results/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

@@ -16,6 +16,9 @@ const BACKEND_DEV_ORIGIN = "http://127.0.0.1:8000";
 
 const shared: NextConfig = {
   reactStrictMode: true,
+  // Hide the on-screen Next.js dev indicator ("N" badge). Compile and runtime errors are
+  // still shown in development.
+  devIndicators: false,
   poweredByHeader: false,
   productionBrowserSourceMaps: false,
   images: { unoptimized: true }, // no image-optimisation server in a static export

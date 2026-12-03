@@ -11,9 +11,9 @@ import { SHA_LEVEL_3_PLAN } from "@/lib/map/shaLevel3";
 
 import { ExamInformation, ExamSelector, StaffNotice } from "./ExamInformation";
 import { FloorMap } from "./FloorMap";
-import { ArrowLeftIcon } from "./icons";
+import { SearchIcon } from "./icons";
 import { KioskHeader } from "./KioskHeader";
-import { RoomHighlight, RouteArrows } from "./map/MapOverlays";
+import { DestinationLabel, RoomHighlight, RouteArrows } from "./map/MapOverlays";
 import { SessionTimer } from "./SessionTimer";
 import { SESSION_TIMEOUT_SECONDS } from "./WelcomeScreen";
 
@@ -26,8 +26,12 @@ const EMPTY_EXAM: Exam = {
 };
 
 /**
- * Screen 2 (reference: "Final Exam Student Page.png"):
- * header + countdown, exam information band, floor map with destination and route.
+ * Screen 2: header + countdown, then side by side (manager request 2026-11-24):
+ * LEFT 35% exam details with a large "Your exam room" label, RIGHT 65% the full floor
+ * map with the destination highlighted.
+ * Data flow: response.exams[selected] feeds BOTH columns, so they always agree:
+ *   left  <- ExamInformation(exam)          (text exactly as published)
+ *   right <- planNavigation(plan, exam.location) -> highlight / route / message
  * Everything on the map is DERIVED from the selected exam during render; nothing is
  * stored, so switching exams can never leave the previous exam's route on screen.
  */
@@ -39,7 +43,6 @@ export function ExamResults({
   onEndSession: () => void;
 }) {
   const [selected, setSelected] = useState(0);
-  const [stepFree, setStepFree] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const secondsLeft = useInactivityTimer({
     enabled: true,
@@ -58,37 +61,52 @@ export function ExamResults({
 
   const navigation = useMemo(
     () =>
-      planNavigation(SHA_LEVEL_3_PLAN, exam.location, { stepFree, reviewMode: MAP_REVIEW_MODE }),
-    [exam.location, stepFree],
+      // No step-free option is offered to students (removed 2026-11-24); no route is ever
+      // labelled accessible. The engine still supports it for when routes are verified.
+      planNavigation(SHA_LEVEL_3_PLAN, exam.location, {
+        stepFree: false,
+        reviewMode: MAP_REVIEW_MODE,
+      }),
+    [exam.location],
   );
-  const hasRoute = navigation.route !== null;
 
   return (
     <div className="flex min-h-dvh flex-col kiosk:h-dvh kiosk:overflow-hidden">
-      <KioskHeader right={<SessionTimer secondsLeft={secondsLeft} />} />
-      <main className="flex flex-1 flex-col gap-3 px-4 py-3 kiosk:min-h-0 sm:px-8">
-        {/* Visually hidden (the reference has no title row) but announced, and the
-            focus target when this screen opens. */}
-        <h1 ref={headingRef} tabIndex={-1} className="sr-only">
-          Your exam information
-        </h1>
+      <KioskHeader compact right={<SessionTimer secondsLeft={secondsLeft} />} />
+      {/* Kiosk-sized screens: two columns, 35% exam details | 65% map, filling the
+          viewport height exactly (no page scroll). minmax(0, …) lets each column shrink
+          below its content's natural width, so long text wraps instead of pushing the
+          map off-screen. Smaller screens: the columns stack and the page scrolls. */}
+      <main className="grid flex-1 gap-4 px-4 py-3 sm:px-6 kiosk:min-h-0 kiosk:grid-cols-[minmax(0,35fr)_minmax(0,65fr)] kiosk:grid-rows-[minmax(0,1fr)] kiosk:gap-5">
+        <section aria-labelledby="exam-info-heading" className="flex flex-col gap-3 kiosk:min-h-0">
+          {/* Visually hidden but announced, and the focus target when this screen opens. */}
+          <h1 id="exam-info-heading" ref={headingRef} tabIndex={-1} className="sr-only">
+            Your exam information
+          </h1>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {exams.length > 1 ? (
-            <ExamSelector exams={exams} selected={selected} onSelect={setSelected} />
-          ) : null}
+          {/* Scrolls only in the rare case it cannot fit (many exams + staff notice on a
+              short screen); New Student Search below it always stays visible. */}
+          <div className="flex flex-col gap-3 short:gap-2 kiosk:min-h-0 kiosk:flex-1 kiosk:overflow-y-auto">
+            {exams.length > 1 ? (
+              <ExamSelector exams={exams} selected={selected} onSelect={setSelected} />
+            ) : null}
+            {showStaff ? <StaffNotice message={response.message ?? SEE_STAFF} /> : null}
+            <ExamInformation
+              studentNumber={response.student_number}
+              exam={exam}
+              destination={navigation.highlight?.name ?? null}
+            />
+          </div>
+
           <button
             type="button"
             onClick={onEndSession}
-            className="ml-auto flex min-h-14 items-center gap-2 rounded-2xl border-2 border-otu-navy bg-white px-6 text-xl font-semibold text-otu-navy focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-otu-blue/40"
+            className="flex min-h-14 shrink-0 items-center justify-center gap-2 rounded-2xl border-2 border-otu-navy bg-white px-6 text-xl font-semibold text-otu-navy focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-otu-blue/40"
           >
-            <ArrowLeftIcon className="h-6 w-6" />
-            Back to Check-In
+            <SearchIcon className="h-6 w-6" />
+            New Student Search
           </button>
-        </div>
-
-        {showStaff ? <StaffNotice message={response.message ?? SEE_STAFF} /> : null}
-        <ExamInformation studentNumber={response.student_number} exam={exam} />
+        </section>
 
         <FloorMap
           // New exam -> fresh map view (zoom/pan reset) and fresh overlay.
@@ -96,6 +114,7 @@ export function ExamResults({
           overlay={
             <>
               {navigation.highlight ? <RoomHighlight place={navigation.highlight} /> : null}
+              {navigation.highlight ? <DestinationLabel place={navigation.highlight} /> : null}
               {navigation.route ? (
                 <RouteArrows
                   route={navigation.route}
@@ -109,24 +128,10 @@ export function ExamResults({
               role="status"
               data-testid="map-status"
               data-route-status={navigation.routeStatus}
-              className={`text-lg font-semibold leading-snug ${
-                hasRoute && navigation.routeStatus === "verified" ? "text-otu-navy" : "text-otu-navy/90"
-              }`}
+              className="text-base font-medium leading-snug text-otu-navy/85 short:text-sm"
             >
               {navigation.message}
             </p>
-          }
-          actions={
-            navigation.highlight ? (
-              <button
-                type="button"
-                aria-pressed={stepFree}
-                onClick={() => setStepFree((on) => !on)}
-                className="flex min-h-14 items-center rounded-xl border-2 border-otu-line bg-white px-4 text-lg font-semibold text-otu-navy focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-otu-blue/40 aria-pressed:border-otu-navy aria-pressed:bg-otu-navy aria-pressed:text-white"
-              >
-                Step-free route
-              </button>
-            ) : null
           }
         />
       </main>

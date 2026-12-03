@@ -27,10 +27,13 @@ class Permission(StrEnum):
     VALIDATE = "validate"
     PUBLISH = "publish"
     ROLLBACK = "rollback"
+    DOWNLOAD = "download"  # download the active approved workbook (contains student data)
 
 
 ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
-    "ExamSchedule.Staff": frozenset({Permission.VIEW, Permission.STAGE, Permission.VALIDATE}),
+    "ExamSchedule.Staff": frozenset(
+        {Permission.VIEW, Permission.STAGE, Permission.VALIDATE, Permission.DOWNLOAD}
+    ),
     "ExamSchedule.Admin": frozenset(Permission),
 }
 

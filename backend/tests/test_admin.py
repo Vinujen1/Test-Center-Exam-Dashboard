@@ -18,8 +18,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.admin.auth import DevSessionProvider
+from app.admin.auth import SESSION_COOKIE, DevSessionProvider
 from app.admin.main import create_admin_app
+from app.admin.sessions import SessionStore
 from app.main import create_app
 from app.publishing.service import PublishingService
 from app.schedule import parser as parser_module
@@ -163,20 +164,233 @@ def test_roles_come_from_the_server_not_the_client(client: TestClient, tmp_path:
     assert forged.status_code == 403
 
 
-def test_session_expires(data_dir: Path) -> None:
-    now = [0.0]
-    provider = DevSessionProvider(ttl=60, clock=lambda: now[0])
-    with _client(create_admin_app(_settings(data_dir), auth_provider=provider)) as c:
-        Staff(c, "dev-staff")
-        assert c.get(f"{API}/dashboard").status_code == 200
-        now[0] = 61
-        assert c.get(f"{API}/dashboard").status_code == 401
+# ===================================================================== session lifetime
+MINUTE, HOUR = 60, 3600
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 5000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def timed(data_dir: Path) -> Iterator[tuple[TestClient, _Clock, SessionStore]]:
+    """A portal whose session clock the test controls (30 min idle, 8 h absolute)."""
+    clock = _Clock()
+    store = SessionStore(idle_seconds=30 * MINUTE, absolute_seconds=8 * HOUR, clock=clock)
+    app = create_admin_app(_settings(data_dir), auth_provider=DevSessionProvider(store))
+    with _client(app) as c:
+        yield c, clock, store
+
+
+def _with_cookie(client: TestClient, token: str) -> TestClient:
+    """Replay a specific session id, as a stolen or stale cookie would be."""
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE, token, domain="127.0.0.1", path="/")
+    return client
+
+
+def test_valid_dev_login_reports_session_expiry(client: TestClient) -> None:
+    response = client.post(f"{API}/auth/dev-login", json={"identity": "dev-staff"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["identity"] == "dev-staff"
+    assert body["idle_timeout_seconds"] == 30 * MINUTE
+    assert body["idle_expires_in_seconds"] == 30 * MINUTE
+    assert body["expires_in_seconds"] == 8 * HOUR
+    assert "max-age=28800" in response.headers["set-cookie"].lower()
+    session = client.get(f"{API}/auth/session").json()
+    assert session["idle_timeout_seconds"] == 30 * MINUTE
+    assert 0 < session["expires_in_seconds"] <= 8 * HOUR
+
+
+def test_session_settings_reach_the_portal(data_dir: Path) -> None:
+    settings = _settings(data_dir, staff_idle_minutes=5, staff_max_session_hours=2)
+    with _client(create_admin_app(settings)) as c:
+        body = c.post(f"{API}/auth/dev-login", json={"identity": "dev-staff"}).json()
+    assert body["idle_expires_in_seconds"] == 5 * MINUTE
+    assert body["expires_in_seconds"] == 2 * HOUR
+
+
+def test_session_expires_after_30_minutes_idle(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, store = timed
+    Staff(c, "dev-staff")
+    clock.now += 30 * MINUTE - 1
+    assert c.get(f"{API}/dashboard").status_code == 200  # this request is activity
+    clock.now += 30 * MINUTE  # then 30 minutes of silence
+    assert c.get(f"{API}/dashboard").status_code == 401
+    assert len(store) == 0  # the expired session was removed, not just refused
+
+
+def test_activity_refreshes_idle_expiry_but_not_absolute_expiry(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, _ = timed
+    Staff(c, "dev-staff")
+    clock.now += 20 * MINUTE
+    session = c.get(f"{API}/auth/session").json()
+    assert session["idle_expires_in_seconds"] == 30 * MINUTE  # refreshed
+    assert session["expires_in_seconds"] == 8 * HOUR - 20 * MINUTE  # not extended
+
+
+def test_session_ends_after_8_hours_despite_continuous_activity(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, _ = timed
+    staff = Staff(c, "dev-admin")
+    for _ in range(47):  # a request every 10 minutes for 7 h 50 min
+        clock.now += 10 * MINUTE
+        assert staff.get("/dashboard").status_code == 200
+    clock.now += 10 * MINUTE  # exactly 8 hours after sign-in
+    assert staff.get("/dashboard").status_code == 401
+    assert staff.post("/auth/logout").status_code == 401  # state changes refused too
+
+
+def test_expired_session_cookie_is_rejected_on_every_endpoint(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, _ = timed
+    staff = Staff(c, "dev-admin")
+    token = c.cookies.get(SESSION_COOKIE)
+    assert token
+    clock.now += 31 * MINUTE
+    _with_cookie(c, token)
+    for path in ("/auth/session", "/dashboard", "/drafts", "/active/workbook"):
+        assert c.get(f"{API}{path}").status_code == 401
+    upload = staff.post("/drafts", content=b"x", headers={"X-Upload-Filename": "a.xlsx"})
+    assert upload.status_code == 401
+    clock.now -= 31 * MINUTE  # even if the clock went back, the record is gone
+    assert c.get(f"{API}/dashboard").status_code == 401
+
+
+def test_sign_in_rotates_the_session_id(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, _, store = timed
+    first = Staff(c, "dev-staff")
+    old_token = c.cookies.get(SESSION_COOKIE)
+    second = Staff(c, "dev-admin")  # same browser signs in again
+    new_token = c.cookies.get(SESSION_COOKIE)
+    assert old_token and new_token and new_token != old_token
+    assert second.csrf != first.csrf
+    assert len(store) == 1  # the earlier session was ended, not left alive
+    assert _with_cookie(c, old_token).get(f"{API}/dashboard").status_code == 401
+    assert _with_cookie(c, new_token).get(f"{API}/auth/session").json()["identity"] == ("dev-admin")
+
+
+def test_planted_session_id_is_never_promoted(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, _, _ = timed
+    _with_cookie(c, "attacker-chosen-value")
+    Staff(c, "dev-staff")
+    assert c.cookies.get(SESSION_COOKIE) != "attacker-chosen-value"
 
 
 def test_logout_ends_the_session(client: TestClient) -> None:
     staff = Staff(client, "dev-admin")
+    token = client.cookies.get(SESSION_COOKIE)
+    assert token
     assert staff.post("/auth/logout").status_code == 204
     assert client.get(f"{API}/dashboard").status_code == 401
+    # Replaying the old cookie after logout does not work either.
+    assert _with_cookie(client, token).get(f"{API}/dashboard").status_code == 401
+
+
+def test_csrf_token_is_still_required_on_a_fresh_session(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, _, _ = timed
+    first = Staff(c, "dev-admin")
+    Staff(c, "dev-admin")  # rotate: the first session's CSRF token must stop working
+    response = c.post(f"{API}/auth/logout", headers={"X-CSRF-Token": first.csrf})
+    assert response.status_code == 403
+
+
+def test_failed_csrf_does_not_extend_the_idle_deadline(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, _ = timed
+    Staff(c, "dev-admin")
+    clock.now += 20 * MINUTE
+    forged = c.post(f"{API}/auth/logout", headers={"X-CSRF-Token": "wrong"})
+    assert forged.status_code == 403
+    clock.now += 10 * MINUTE  # 30 min after the last ACCEPTED request
+    assert c.get(f"{API}/dashboard").status_code == 401
+
+
+def test_permission_refusal_still_counts_as_activity(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    """A signed-in user whose role refuses an action is still active (CSRF passed)."""
+    c, clock, _ = timed
+    staff = Staff(c, "dev-staff")
+    clock.now += 20 * MINUTE
+    assert staff.post("/versions/v-x/rollback", json={"confirm": True}).status_code == 403
+    clock.now += 20 * MINUTE
+    assert c.get(f"{API}/dashboard").status_code == 200
+
+
+def test_stay_signed_in_refreshes_idle_but_cannot_pass_the_absolute_limit(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    """The portal's "Stay signed in" button is GET /auth/session."""
+    c, clock, _ = timed
+    staff = Staff(c, "dev-admin")
+    for _ in range(47):
+        clock.now += 10 * MINUTE
+        assert staff.get("/auth/session").status_code == 200
+    clock.now += 9 * MINUTE  # 7 h 59 min after sign-in
+    session = staff.get("/auth/session").json()
+    assert session["expires_in_seconds"] == MINUTE
+    assert session["idle_expires_in_seconds"] == MINUTE  # capped, not 30 min
+    clock.now += MINUTE
+    assert staff.get("/auth/session").status_code == 401
+
+
+def _deletes_session_cookie(response: httpx.Response) -> bool:
+    cookie = response.headers.get("set-cookie", "").lower()
+    return cookie.startswith(f"{SESSION_COOKIE}=") and "max-age=0" in cookie
+
+
+def test_expired_session_cookie_is_cleared(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    c, clock, _ = timed
+    Staff(c, "dev-staff")
+    clock.now += 30 * MINUTE
+    response = c.get(f"{API}/dashboard")
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Your session has ended. Please sign in again."
+    assert _deletes_session_cookie(response)
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie and "path=/" in cookie
+    assert c.cookies.get(SESSION_COOKIE) is None  # the client really dropped it
+
+
+def test_unknown_session_cookie_is_cleared(client: TestClient) -> None:
+    response = _with_cookie(client, "forged-or-stale").get(f"{API}/auth/session")
+    assert response.status_code == 401
+    assert _deletes_session_cookie(response)
+
+
+def test_request_without_a_cookie_gets_no_cookie_header(client: TestClient) -> None:
+    response = client.get(f"{API}/auth/session")
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Please sign in to continue."
+    assert "set-cookie" not in response.headers
+
+
+def test_logout_clears_the_cookie(client: TestClient) -> None:
+    staff = Staff(client, "dev-staff")
+    response = staff.post("/auth/logout")
+    assert response.status_code == 204
+    assert _deletes_session_cookie(response)
 
 
 # ===================================================================== CSRF / origin
@@ -412,12 +626,19 @@ def test_all_staff_responses_are_no_store(client: TestClient) -> None:
 
 
 # ===================================================================== rooms
-def test_room_status_is_read_only_and_reports_no_verified_routes(client: TestClient) -> None:
+def test_room_status_is_read_only_and_reports_confirmed_routes(client: TestClient) -> None:
     staff = Staff(client, "dev-staff")
     rooms = staff.get("/rooms").json()
-    assert rooms["routes_verified"] == 0
+    assert rooms["routes_verified"] == 10  # confirmed by the project owner, 2026-11-24
+    assert rooms["routes_pending"] == 0
     assert any(r["place_id"] == "SHA 356" for r in rooms["rooms"])
-    assert {"text": "SAS ROOM 345", "verified": False} in rooms["unverified_aliases"]
+    # "SAS" / "SAS Hallway" -> the SAS Hallway AREA; no individual SAS room is ever aliased.
+    assert rooms["unverified_aliases"] == []
+    sas = {
+        a["text"] for r in rooms["rooms"] if r["place_id"] == "SAS HALLWAY" for a in r["aliases"]
+    }
+    assert sas == {"SAS", "SAS HALLWAY"}
+    assert not any("ROOM" in a["text"] for r in rooms["rooms"] for a in r["aliases"])
     assert staff.post("/rooms").status_code == 405
 
 

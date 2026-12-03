@@ -18,7 +18,7 @@ exam time, room, and a floor-map route on SHA Level 3.
 ## Architecture in one picture
 
 ```
-Edge (kiosk mode) ──► http://127.0.0.1:8000 ──► FastAPI (one process)
+Edge (full-screen) ──► http://127.0.0.1:8000 ──► FastAPI (one process)
                                                  ├─ /api/...  JSON API
                                                  └─ /...      static Next.js export (frontend/out)
 ```
@@ -50,6 +50,8 @@ cd backend
 python -m venv .venv
 .venv/Scripts/python -m pip install -e ".[dev]"      # Windows (Git Bash)
 # source .venv/bin/activate && pip install -e ".[dev]"  # macOS/Linux
+# Optional (Phase 7B, staff sign-in prep): ".[dev,entra]" adds MSAL; its behaviour
+# tests (tests/test_msal_behaviour.py) are skipped without it.
 
 # Frontend
 cd ../frontend
@@ -58,7 +60,7 @@ npm ci
 
 ## Running
 
-**Kiosk mode (what the kiosk PC runs):**
+**Kiosk mode (what the Test Centre laptop runs; open the page full-screen, F11):**
 
 ```bash
 cd frontend && npm run build          # writes frontend/out/

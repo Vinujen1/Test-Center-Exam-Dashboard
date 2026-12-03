@@ -45,12 +45,30 @@ class Settings(BaseSettings):
     # "development" = fixed test identities, ONLY allowed with KIOSK_ENV=development.
     # Phase 7B adds "entra".
     admin_auth: Literal["none", "development"] = "none"
+    # Staff sessions (Phase 7B step 1). Secure defaults; bounded so a typo cannot create a
+    # day-long idle session. IT policy may shorten them (docs/authentication.md §4).
+    staff_idle_minutes: int = Field(default=30, ge=1, le=120)
+    staff_max_session_hours: int = Field(default=8, ge=1, le=12)
 
     @model_validator(mode="after")
     def _development_auth_only_in_development(self) -> Settings:
         if self.admin_auth == "development" and self.env != "development":
             raise ValueError("KIOSK_ADMIN_AUTH=development is refused unless KIOSK_ENV=development")
         return self
+
+    @model_validator(mode="after")
+    def _idle_within_absolute(self) -> Settings:
+        if self.staff_idle_minutes > self.staff_max_session_hours * 60:
+            raise ValueError("KIOSK_STAFF_IDLE_MINUTES cannot exceed KIOSK_STAFF_MAX_SESSION_HOURS")
+        return self
+
+    @property
+    def staff_idle_seconds(self) -> int:
+        return self.staff_idle_minutes * 60
+
+    @property
+    def staff_max_session_seconds(self) -> int:
+        return self.staff_max_session_hours * 60 * 60
 
     # Phase 6: all schedule storage lives under this project-local folder (git-ignored):
     #   incoming/  staff drop candidate .xlsx files here
@@ -59,6 +77,31 @@ class Settings(BaseSettings):
     # How often the running kiosk checks active.json for a newly published schedule.
     # 0 disables polling (the active publication is then loaded at startup only).
     publish_poll_seconds: int = Field(default=5, ge=0, le=300)
+
+    # Incoming-folder importer (python -m app.publishing watch): scan interval, and how
+    # long a file must stay unchanged before it is treated as fully copied.
+    import_poll_seconds: float = Field(default=3.0, ge=0.5, le=300)
+    # The STAFF app (python -m app.admin) watches incoming/ itself while it runs, so a
+    # copied workbook becomes a draft without starting anything else. Drafts only: it
+    # never publishes. The kiosk app never watches (it may only read data/publish).
+    # A separate `python -m app.publishing watch` can still run; a lock keeps them apart.
+    staff_folder_import: bool = True
+    # TRUSTED-FOLDER AUTOMATIC PUBLISHING (docs/publishing.md). OFF by default.
+    # When on, workbooks in data/incoming/YYYY-MM-DD/ are validated, combined into that
+    # exam day's schedule and published WITHOUT an Admin (live at once if the date is
+    # today). Enable only after IT has restricted write access to data/incoming to
+    # authorised Test Centre staff, and the institution has approved the workflow.
+    # Files directly in data/incoming/ always stay on the Admin-approved draft workflow.
+    auto_import_dated_folders: bool = False
+    import_settle_seconds: float = Field(default=3.0, ge=0, le=300)
+    # A draft with fewer exam entries than (1 - ratio) x the active schedule's is flagged and
+    # needs explicit acknowledgement to publish (protects against a half-copied export).
+    # Entry COUNTS, not student overlap: each exam day is its own schedule, so a new day
+    # legitimately has different students.
+    significant_drop_ratio: float = Field(default=0.5, gt=0, le=1)
+    # Retention: unpublished drafts older than this may be pruned (python -m app.publishing
+    # prune-drafts). Published versions are never pruned automatically. 0 = keep forever.
+    draft_retention_days: int = Field(default=90, ge=0, le=3650)
 
     # DEVELOPMENT OVERRIDE (Phase 3): load this exact file at startup instead of the
     # active publication. When set, publication polling is disabled.
@@ -71,6 +114,22 @@ class Settings(BaseSettings):
     # The window is capped at 5 minutes so a limit can never become a long lockout.
     lookup_max_requests: int = Field(default=30, ge=1, le=600)
     lookup_window_seconds: int = Field(default=60, ge=1, le=300)
+
+    @model_validator(mode="after")
+    def _data_never_inside_served_folders(self) -> Settings:
+        """Schedule files (student data) must never be reachable as static web files."""
+        data = self.data_dir.resolve()
+        for served in (self.frontend_dist, self.staff_portal_dist):
+            root = served.resolve()
+            if data == root or data.is_relative_to(root):
+                raise ValueError("KIOSK_DATA_DIR must not overlap a folder served to browsers")
+        return self
+
+    @property
+    def data_dir_in_project(self) -> bool:
+        """True when schedule data lives inside the source tree (development layout).
+        Real student data must use a protected folder outside it (docs/operations.md)."""
+        return self.data_dir.resolve().is_relative_to(PROJECT_ROOT.resolve())
 
     @field_validator("host")
     @classmethod

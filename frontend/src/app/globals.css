@@ -30,6 +30,13 @@
  */
 @custom-variant kiosk (@media (min-width: 1024px) and (min-height: 700px));
 
+/*
+ * "short:" variant = a short landscape display such as 1366x768. The results screen
+ * tightens vertical spacing so the large room label stays visible even with several
+ * exams listed (1920x1080 is unaffected).
+ */
+@custom-variant short (@media (max-height: 820px));
+
 /* The kiosk is a single fixed light theme on a managed display: no dark mode. */
 html {
   color-scheme: light;

@@ -35,6 +35,7 @@ export function useInactivityTimer({ enabled, timeoutSeconds, onTimeout }: Optio
     if (!enabled) return;
     const timeoutMs = timeoutSeconds * 1000;
     let deadline = performance.now() + timeoutMs;
+    let lastTickWall = Date.now();
 
     const restart = () => {
       deadline = performance.now() + timeoutMs;
@@ -42,7 +43,13 @@ export function useInactivityTimer({ enabled, timeoutSeconds, onTimeout }: Optio
     };
     const tick = () => {
       const remainingMs = deadline - performance.now();
-      if (remainingMs <= 0) {
+      // Laptop sleep / closed lid: timers stop, and the monotonic clock may not count
+      // the time asleep. If the wall clock shows the page was suspended for longer than
+      // the whole timeout, the session is over. (A large forward clock jump also ends
+      // it early: the privacy-safe direction.)
+      const suspendedMs = Date.now() - lastTickWall;
+      lastTickWall = Date.now();
+      if (remainingMs <= 0 || suspendedMs > timeoutMs) {
         window.clearInterval(interval);
         onTimeoutRef.current();
         return;

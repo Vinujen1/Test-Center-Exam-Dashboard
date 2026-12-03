@@ -132,6 +132,14 @@ class ScheduleStore:
             )
             return new_schedule
 
+    def unload(self, reason: str) -> None:
+        """Stop serving (one assignment, like a load). Lookups then answer "not available,
+        see staff". Used when a dated schedule's exam day has passed."""
+        with self._load_lock:
+            if self._active is not None:
+                logger.info("Schedule %s withdrawn (%s)", self._active.source_name, reason)
+            self._active = None
+
     def lookup(self, student_number: object) -> StudentRecord | None:
         """O(1) lookup. None if the input is not a valid student number or has no exams."""
         active = self._active  # one snapshot for the whole lookup

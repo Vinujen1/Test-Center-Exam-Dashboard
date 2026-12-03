@@ -16,10 +16,10 @@ Requirements: [requirements.md](requirements.md).
 | 5 | Interactive floor navigation | ✅ Approved 2026-11-23 (arrows stay off until on-site verification) |
 | 6 | Secure Excel publishing: validation, drafts and previews, publishing, versioning, rollback | ✅ Implemented, awaiting review |
 | 7A | Staff administration portal: dashboard UI, protected admin endpoints, upload and validation UI | ⏳ (local prototype, test-only auth) |
-| 7B | Microsoft Entra authentication: org sign-in, MFA policy, app roles, token validation, role-based API authorization | ⏳ blocked on IT approval |
-| 7C | Microsoft 365 / SharePoint: approved storage, Microsoft Graph, secure schedule sync, offline fallback | ⏳ blocked on IT approval |
+| 7B | Server-side Microsoft Entra sign-in for the staff portal (MSAL Python, confidential client), session hardening (30 min idle / 8 h absolute), app roles, audit events. Plan: [authentication.md](authentication.md) | 📝 Planned 2026-12-01, awaiting review. Session hardening can start; Entra sign-in **pending IT approval** |
+| ~~7C~~ | ~~Microsoft 365 / SharePoint: approved storage, Microsoft Graph, schedule sync~~ | ➖ Out of scope 2026-12-01 (optional future consideration) |
 | 8 | Security, privacy & integration testing (end-to-end verification, not first introduction) | ⏳ |
-| 9 | Local Windows kiosk deployment | ⏳ |
+| 9 | Local deployment on a university-managed Windows laptop | ⏳ |
 
 ### Security in every phase
 
@@ -34,10 +34,9 @@ Security is built into each phase, not deferred to Phase 8:
 | 5 | Verified-only room mappings; unverified -> "see staff" |
 | 6 | Validation gate before publish, immutable versions, audited rollback |
 | 7A | Separate app/boundary from the kiosk; deny-by-default role checks on every endpoint |
-| 7B | Token signature/issuer/audience/expiry validation; app roles; MFA via Conditional Access |
-| 7C | Least-privilege Graph permission (`Sites.Selected`), certificate auth, kiosk pull-only |
+| 7B | Server-side sign-in (no tokens in the browser); ID token from the back channel only, with issuer/audience/expiry/nonce/tenant/role checks; session rotation, idle and absolute expiry; CSRF; app roles; MFA via Conditional Access (pending IT) |
 | 8 | Threat-model review, privacy review, penetration-style and integration testing |
-| 9 | Assigned Access, BitLocker, Defender, firewall, least-privilege service account |
+| 9 | Edge full-screen/kiosk policy, BitLocker, Defender, firewall, screen lock, cable lock, least-privilege account |
 
 ## Phase 0 refinements (approved)
 
@@ -69,6 +68,53 @@ Security is built into each phase, not deferred to Phase 8:
 - **2026-11-23: Staff administration added** as a separate workflow and security
   boundary (Entra ID, two app roles, admin API). The kiosk's loopback server is never
   exposed to the network; the kiosk pulls published schedules.
+- **2026-12-01: Phase 7B authentication decisions** (detail and status labels in
+  [authentication.md](authentication.md) §1). *Project decisions, not IT approvals.*
+  1. Keep `ExamSchedule.Staff` and `ExamSchedule.Admin`.
+  2. Staff **keep** full-workbook download (the Excel correction workflow depends on
+     it). Restricting it to Admin is **pending manager approval**.
+  3. Local-only deployment, Excel publishing workflow, staff portal, authorization layer
+     and audit log are kept. SharePoint / Graph and a hosted staff server leave the
+     current scope (former Phase 7C) and stay optional future considerations. This
+     supersedes "the kiosk pulls published schedules" above: the kiosk reads the local
+     `data/publish` folder.
+  4. Server-side Entra sign-in through FastAPI and **MSAL Python** (library approved;
+     not installed until implementation), reusing `AuthProvider`, HttpOnly sessions,
+     CSRF, permission checks and audit logging.
+  5. No Microsoft token in browser JavaScript, storage or URLs.
+  6. Proposed sessions: 30-minute idle, 8-hour absolute, rotation at sign-in, logout
+     ends the app and Microsoft sessions.
+  7. Student kiosk stays separate from staff authentication.
+  8. `prompt=select_account` initially, subject to IT; it does not guarantee fresh
+     authentication.
+  9. No extra JWT library: the ID token is accepted only from MSAL's back-channel
+     response (OIDC Core §3.1.3.7); app adds tenant/role checks; no custom cryptography.
+     MSAL behaviour to be verified against the pinned version.
+  10. **Pending Ontario Tech IT:** localhost redirect URI, application credential, API
+      permissions, app-role assignment, MFA / Conditional Access, device and browser
+      configuration. **Pending privacy review:** any real student data. Microsoft sign-in
+      stays disabled until these are approved.
+
+- **2026-12-01: Phase 7B step 3 (MSAL verification) done.** msal 1.39.0 pinned as the
+  optional `entra` extra. Finding: since msal 1.38 the ID token is **not validated** by
+  MSAL (only decoded); D10 ("no extra JWT library") is withdrawn.
+- **2026-12-01: ID token validation design.** Who-checks-what split between MSAL and
+  the app; **D10a** PyJWT recommended (pinned `>=2.15.1,<3.0` in the `entra` extra),
+  **pending review**; **D11** no session until every check passes; 51 offline
+  specification tests. Details: [authentication.md](authentication.md) §5.
+- **2026-12-01: New requirement proposed: manual examination entry** (add / edit /
+  remove records in the portal). Assessment and open decisions:
+  [manual-entry.md](manual-entry.md). **Not approved for implementation**; open
+  decisions include student names, per-record exam dates and record-level visibility.
+
+- **2026-12-01: Trusted-folder automatic import (opt-in).** Workbooks in
+  `data/incoming/YYYY-MM-DD/` are validated, combined into that exam day's schedule and
+  published without an Admin; the folder name is the exam date (the export has no date
+  column). Same-date files combine; a conflicting record rejects the whole file; future
+  dates wait for their day; the kiosk serves a dated schedule only on its date. Files
+  directly in `incoming/` keep the Admin draft workflow. `KIOSK_AUTO_IMPORT_DATED_FOLDERS`
+  is **off by default** until IT restricts folder access and the institution approves.
+  This changes the earlier rule "never publish automatically" **only** for that opt-in.
 
 ## Phase 1: definition of done
 

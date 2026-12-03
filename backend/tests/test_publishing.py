@@ -10,6 +10,7 @@ import threading
 import time
 import zipfile
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
 from pathlib import Path
 
@@ -36,6 +37,8 @@ from app.publishing.models import DraftState, VersionRecord
 from app.publishing.service import PublishingService
 from app.publishing.watcher import PublicationWatcher, SyncResult
 from app.schedule import parser as parser_module
+from app.schedule.locations import MapStatus, classify
+from app.schedule.models import ExamLocation
 from app.schedule.store import ScheduleStore
 from devtools.synthetic_schedule import (
     ACCOMMODATION_SENTINEL,
@@ -149,7 +152,7 @@ def test_report_counts_incomplete_unmatchable_and_conflicts(
     assert {i.category for i in draft.issues} == {"unmatchable", "incomplete", "review"}
 
 
-def test_report_flags_unknown_and_unverified_rooms(svc: PublishingService, data_dir: Path) -> None:
+def test_report_flags_unknown_rooms(svc: PublishingService, data_dir: Path) -> None:
     rows = [
         _row(999300001, test_room="SHA 356"),
         _row(999300002, test_room="SAS", seat="Room 345"),
@@ -161,11 +164,27 @@ def test_report_flags_unknown_and_unverified_rooms(svc: PublishingService, data_
     statuses = {loc.label: loc.status for loc in svc.stage("rooms.xlsx", STAFF).locations}
     assert statuses == {
         "SHA 356": "mapped",
-        "SAS - Room 345": "unverified",
+        # "SAS" = the SAS Hallway area (2026-11-24): shown on the map as the hallway,
+        # never as a guessed "Room 345".
+        "SAS Hallway - Room 345": "mapped",  # "SAS" cleaned to the official name
         "U Class - Room 12": "unknown",
         "(missing)": "missing",
-        "Test Center - Room 2": "mapped",
+        "Test Centre - Room 2": "mapped",
     }
+
+
+def test_classify_reports_pending_aliases_as_unverified() -> None:
+    # The shared alias file has no pending alias today; the rule is still enforced.
+    aliases = {"SHA 356": True, "SAS ROOM 345": False}
+    assert classify(ExamLocation("SAS", "Room 345"), aliases) is MapStatus.UNVERIFIED
+    # A pending specific match never falls back to a verified area alias.
+    assert classify(ExamLocation("SAS", "Room 345"), {**aliases, "SAS": True}) is (
+        MapStatus.UNVERIFIED
+    )
+    assert classify(ExamLocation("sha  356"), aliases) is MapStatus.MAPPED
+    assert classify(ExamLocation("U Class"), aliases) is MapStatus.UNKNOWN
+    assert classify(None, aliases) is MapStatus.MISSING
+    assert classify(ExamLocation("SHA 356"), None) is MapStatus.UNCHECKED
 
 
 def test_file_with_no_valid_student_ids_is_rejected_and_unpublishable(
@@ -687,3 +706,36 @@ def test_cli_full_workflow(
     assert "FAILED" in capsys.readouterr().err
     full_text = staged + transcript
     assert not any(number in full_text for number in _numbers(rows))
+
+
+# ===================================================================== history ordering
+def _publish_days(service: PublishingService, data_dir: Path, count: int) -> list[str]:
+    ids = []
+    for day in range(count):
+        _day(data_dir, f"day{day}.xlsx", seed=500 + day)
+        draft = service.stage(f"day{day}.xlsx", STAFF)
+        ids.append(service.publish(draft.draft_id, ADMIN).version_id)
+    return ids
+
+
+def test_history_is_newest_first_even_when_versions_share_a_timestamp(data_dir: Path) -> None:
+    # Regression: ids have one-second resolution + a random suffix, so publishes in the
+    # same second used to be listed in random order (flaky admin workflow test).
+    frozen = datetime(2026, 12, 10, 14, 30, tzinfo=UTC)
+    service = PublishingService(data_dir, lock_timeout=2.0, clock=lambda: frozen)
+    published = _publish_days(service, data_dir, 5)
+
+    for _ in range(3):  # stable across repeated reads
+        assert [v.version_id for v in _versions(service)] == published[::-1]
+    times = [v.published_at for v in reversed(_versions(service))]
+    assert times == sorted(times) and len(set(times)) == len(times)  # strictly increasing
+    assert service.read_active_pointer().version_id == published[-1]  # type: ignore[union-attr]
+
+
+def test_history_order_survives_a_clock_that_steps_backwards(data_dir: Path) -> None:
+    # Every clock reading is one minute EARLIER than the previous one (e.g. NTP correction).
+    start = datetime(2026, 12, 10, 14, 30, tzinfo=UTC)
+    readings = iter(start - timedelta(minutes=i) for i in range(100))
+    service = PublishingService(data_dir, lock_timeout=2.0, clock=lambda: next(readings))
+    published = _publish_days(service, data_dir, 3)
+    assert [v.version_id for v in _versions(service)] == published[::-1]

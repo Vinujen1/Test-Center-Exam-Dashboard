@@ -209,7 +209,37 @@ describe("results screen", () => {
     expect(screen.queryByRole("group", { name: /exams listed/ })).not.toBeInTheDocument();
     expect(screen.getByRole("img", { name: /Floor map/ })).toBeInTheDocument();
     expect(screen.getByRole("timer")).toHaveTextContent("1:00");
-    expect(document.body.textContent).not.toMatch(/Seat|Name|Accommodation|Instructor/);
+    expect(document.body.textContent).not.toMatch(/Seat|Name|Accommodation|Instructor|Faculty/);
+  });
+
+  it("shows the assigned room as the large 'Your exam room' label beside the map", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+
+    const room = screen.getByTestId("exam-room");
+    expect(within(room).getByRole("term")).toHaveTextContent(/Your exam room/i);
+    expect(within(room).getByRole("definition")).toHaveTextContent("SHA 356");
+    expect(room).not.toHaveTextContent(/not shown on the map/);
+    // Left column (details + New Student Search) comes before the map in reading order.
+    const details = screen.getByRole("region", { name: "Your exam information" });
+    expect(details).toContainElement(room);
+    expect(details).toContainElement(screen.getByRole("button", { name: /New Student Search/ }));
+    expect(details.compareDocumentPosition(screen.getByRole("figure"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it("says when an assigned area is not on the map, without hiding it", async () => {
+    const uclass = { ...SOFE, location: { area: "U Class", room: "Room 12" } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([uclass]))));
+    render(<KioskApp />);
+    await lookUp();
+    const room = screen.getByTestId("exam-room");
+    expect(room).toHaveTextContent("U Class – Room 12"); // the published wording is still shown
+    expect(room).toHaveTextContent(
+      "This location is not shown on the map. Please see Test Centre staff for assistance.",
+    );
   });
 
   it("shows 'Not provided' and the staff message for missing information", async () => {
@@ -282,13 +312,16 @@ describe("floor map navigation", () => {
   const highlighted = () => screen.queryByTestId("room-highlight")?.getAttribute("data-place");
   const mapStatus = () => screen.getByTestId("map-status");
 
-  it("highlights SHA 356 and explains that walking directions are not yet verified", async () => {
+  it("highlights SHA 356, tags it, and shows the verified orange route", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
     render(<KioskApp />);
     await lookUp();
     expect(highlighted()).toBe("SHA 356");
-    expect(screen.queryByTestId("route")).not.toBeInTheDocument(); // no unverified arrows
-    expect(mapStatus()).toHaveTextContent("Walking directions to this room have not been verified");
+    expect(screen.getByTestId("route")).toHaveAttribute("data-variant", "verified");
+    expect(screen.getAllByTestId("route-arrow").length).toBeGreaterThan(0);
+    expect(mapStatus()).toHaveTextContent("Follow the orange arrows to your exam location.");
+    expect(document.body.textContent).not.toMatch(/preview|not verified|not yet confirmed/i);
+    expect(screen.getByTestId("destination-label")).toHaveTextContent("YOUR ROOM");
   });
 
   it("highlights the Test Centre (SHA 344) for 'Test Center' exams", async () => {
@@ -307,12 +340,16 @@ describe("floor map navigation", () => {
 
     const group = screen.getByRole("group", { name: /exams listed/ });
     fireEvent.click(within(group).getAllByRole("button")[1]); // SOFE: "SAS - Room 345"
-    // The SAS alias is not verified yet: no highlight may remain from the previous exam.
-    expect(highlighted()).toBeUndefined();
-    expect(mapStatus()).toHaveTextContent("Please see Test Centre staff for assistance.");
+    // The highlight MOVES to the SAS Hallway area (never a guessed Room 345); nothing from
+    // the previous exam remains, and the room label on the left switches with it.
+    expect(screen.getAllByTestId("room-highlight")).toHaveLength(1);
+    expect(highlighted()).toBe("SAS HALLWAY");
+    expect(screen.queryByTestId("destination-label")).not.toBeInTheDocument();
+    expect(screen.getByTestId("exam-room")).toHaveTextContent("SAS – Room 345");
 
     fireEvent.click(within(group).getAllByRole("button")[0]);
     expect(highlighted()).toBe("SHA 356");
+    expect(screen.getByTestId("exam-room")).toHaveTextContent("SHA 356");
   });
 
   it("never highlights an unknown room", async () => {
@@ -325,15 +362,65 @@ describe("floor map navigation", () => {
     expect(screen.getByRole("img", { name: /Floor map/ })).toBeInTheDocument(); // map kept
   });
 
-  it("step-free option says so honestly when no step-free route is confirmed", async () => {
+  it("has no step-free control at all; the map toolbar has only zoom controls", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
     render(<KioskApp />);
     await lookUp();
-    const toggle = screen.getByRole("button", { name: "Step-free route" });
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
-    expect(mapStatus()).toHaveTextContent("A step-free route to this room has not been verified");
+    expect(screen.queryByRole("button", { name: /step-free/i })).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/step-free|not verified|accessible route/i);
+    const figure = screen.getByRole("figure");
+    expect(within(figure).getAllByRole("button").map((b) => b.textContent)).toEqual(["−", "+", "Reset"]);
+  });
+
+  it("SAS: highlights the SAS Hallway AREA, names it on the left, and routes there", async () => {
+    const sas = { ...SOFE, location: { area: "SAS", room: null } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([sas]))));
+    render(<KioskApp />);
+    await lookUp();
+    const highlight = screen.getByTestId("room-highlight");
+    expect(highlight).toHaveAttribute("data-place", "SAS HALLWAY");
+    expect(highlight).toHaveAttribute("data-kind", "area");
+    expect(screen.getByTestId("exam-room-name")).toHaveTextContent("SAS Hallway");
+    expect(screen.getByTestId("exam-room")).not.toHaveTextContent(/not shown on the map/);
+    expect(screen.queryByTestId("destination-label")).not.toBeInTheDocument(); // an area, not "your room"
+    expect(screen.getByTestId("route")).toHaveAttribute("data-variant", "verified");
+    expect(mapStatus()).toHaveTextContent("Follow the orange arrows to your exam location.");
+  });
+
+  it("shows the map's name for a bare 'Test Center' and keeps published room details", async () => {
+    const bare = { ...MATH, location: { area: "Test Center", room: null } };
+    const withRoom = { ...MATH, location: { area: "Test Center", room: "Room 2" } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([bare, withRoom]))));
+    render(<KioskApp />);
+    await lookUp();
+    expect(screen.getByTestId("exam-room-name")).toHaveTextContent("Test Centre");
+    fireEvent.click(within(screen.getByRole("group", { name: /exams listed/ })).getAllByRole("button")[1]);
+    expect(screen.getByTestId("exam-room-name").textContent).toBe("Test Center – Room 2");
+  });
+
+  it("no destination tag or route when the room is not on the map", async () => {
+    const uclass = { ...SOFE, location: { area: "U Class", room: null } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([uclass]))));
+    render(<KioskApp />);
+    await lookUp();
+    expect(screen.queryByTestId("room-highlight")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("destination-label")).not.toBeInTheDocument();
     expect(screen.queryByTestId("route")).not.toBeInTheDocument();
+    expect(mapStatus()).toHaveTextContent("Please see Test Centre staff for assistance.");
+  });
+
+  it("sizes the room name by length so long names wrap instead of overflowing", async () => {
+    const long = { ...MATH, location: { area: "Test Centre", room: "Room 14" } };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH, long]))));
+    render(<KioskApp />);
+    await lookUp();
+    const name = () => screen.getByTestId("exam-room-name");
+    expect(name()).toHaveTextContent("SHA 356");
+    expect(name().className).toContain("17cqi"); // largest tier
+    fireEvent.click(within(screen.getByRole("group", { name: /exams listed/ })).getAllByRole("button")[1]);
+    expect(name().textContent).toBe("Test Centre – Room 14"); // dash kept with "Centre"
+    expect(name().className).toContain("10cqi"); // smallest tier
+    expect(name().className).toContain("[overflow-wrap:anywhere]");
   });
 
   it("resets map zoom when switching exams", async () => {
@@ -398,11 +485,11 @@ describe("errors on the welcome screen", () => {
 });
 
 describe("session clearing", () => {
-  it("Back to Check-In clears everything immediately", async () => {
+  it("New Student Search clears everything immediately", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
     render(<KioskApp />);
     await lookUp();
-    fireEvent.click(screen.getByRole("button", { name: /Back to Check-In/ }));
+    fireEvent.click(screen.getByRole("button", { name: /New Student Search/ }));
 
     expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
     expect(input().value).toBe("");
@@ -485,6 +572,77 @@ describe("session clearing", () => {
     });
     expect(document.body.textContent).not.toContain(NUMBER);
   });
+
+  it("clears results when the laptop window is minimised, switched away from, or locked", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+
+    visibility.mockReturnValue("visible"); // e.g. a notification: still visible, keep session
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.getByRole("heading", { name: "Your exam information" })).toBeInTheDocument();
+
+    visibility.mockReturnValue("hidden");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(NUMBER);
+    visibility.mockRestore();
+  });
+
+  it("ends the session after laptop sleep longer than the timeout", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+    await advance(5_000);
+    // Asleep for 5 minutes: the wall clock moves, timers did not run meanwhile.
+    vi.setSystemTime(Date.now() + 5 * 60_000);
+    await advance(250); // the first tick after waking
+    expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(NUMBER);
+  });
+
+  it("mouse clicks, mouse wheel and keyboard keys all restart the countdown", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+
+    const fired: [string, () => void][] = [
+      ["mouse click", () => fireEvent.pointerDown(document.body, { pointerType: "mouse" })],
+      ["mouse wheel", () => fireEvent.wheel(screen.getByTestId("floor-map-canvas"))],
+      ["arrow key on the map", () => fireEvent.keyDown(screen.getByTestId("floor-map-canvas"), { key: "ArrowLeft" })],
+      ["Tab key", () => fireEvent.keyDown(document.body, { key: "Tab" })],
+    ];
+    for (const [, fire] of fired) {
+      await advance(45_000);
+      fire();
+      await advance(250);
+      expect(screen.getByRole("timer")).toHaveTextContent("1:00");
+    }
+    // Merely moving the mouse is NOT activity (a bumped trackpad must not keep a
+    // student's information on a shared laptop).
+    await advance(50_000);
+    fireEvent.pointerMove(document.body, { pointerType: "mouse" });
+    await advance(10_000);
+    expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
+  });
+
+  it("keyboard-only use: type the number, press Enter, then Tab to New Student Search", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    fireEvent.change(input(), { target: { value: NUMBER } }); // physical keyboard typing
+    fireEvent.submit(input().form!); // Enter
+    await flush();
+    const back = screen.getByRole("button", { name: /New Student Search/ });
+    expect(back.tabIndex).toBe(0); // native button: reachable with Tab, activated with Enter/Space
+    expect(screen.getByTestId("floor-map-canvas").tabIndex).toBe(0); // map takes arrow keys
+    fireEvent.click(back); // Enter/Space on a focused <button> fires click
+    expect(input().value).toBe("");
+  });
 });
 
 describe("privacy", () => {
@@ -498,7 +656,7 @@ describe("privacy", () => {
 
     render(<KioskApp />);
     await lookUp();
-    fireEvent.click(screen.getByRole("button", { name: /Back to Check-In/ }));
+    fireEvent.click(screen.getByRole("button", { name: /New Student Search/ }));
 
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);

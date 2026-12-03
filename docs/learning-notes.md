@@ -53,7 +53,7 @@ A Pydantic model is a class whose type hints are *enforced at runtime*.
 Instead of a route importing a global store, it *declares what it needs*:
 `store: Annotated[ScheduleStore, Depends(get_schedule_store)]`. FastAPI calls the
 provider per request and passes the result in. Benefits: tests inject a synthetic
-store via `create_app(schedule_store=...)`; Phase 7C can swap how the store is filled
+store via `create_app(schedule_store=...)`; a future storage option (e.g. SharePoint sync, out of current scope) could swap how the store is filled
 without changing the route; cross-cutting rules (rate limits) live in one place.
 
 ### Authentication vs input validation
@@ -182,3 +182,47 @@ when 30 remain. Refused requests are not recorded, so the wait never grows.
    `active.json` is damaged?
 4. How does `expected_sha256` stop a file edited after publication from going live?
 5. What changes in `PublishingService` when the Entra staff API arrives? (Answer: nothing.)
+
+## Manager-requested updates (2026-11-24)
+
+**New dataset through the existing pipeline.** `Copy of Sample.xlsx` (7 columns, no Seat
+Number, no names) was *copied* into `data/incoming/`, then `stage` → `report` →
+`publish`. No parser change was needed: the parser reads an allow-list of columns, so the
+extra "Faculty Name" column is never read, and Seat Number was already optional. The
+running kiosk switched within one 5 s poll; after a restart it reloaded the same
+version from `active.json`. Rollback to the old synthetic versions was exercised both ways.
+
+**Side-by-side results layout (CSS grid).**
+`grid-cols-[minmax(0,35fr)_minmax(0,65fr)]` splits the free width 35 : 65. `fr` units share
+leftover space; `minmax(0, …)` overrides a grid item's default minimum (its content width),
+so a long room name wraps instead of widening its column and squeezing the map.
+`grid-rows-[minmax(0,1fr)]` + `h-dvh` make the single row exactly the viewport height,
+which is what lets the map shrink to fit instead of making the page scroll. A `short:`
+variant (max-height 820px) trims spacing on 1366×768 so the room label never scrolls away.
+
+**One source, two views.** `response.exams[selected]` feeds both columns: the left panel
+prints the published wording, the right map runs `planNavigation()` on the same
+`exam.location`. Because both are derived during render (nothing cached in state), switching
+exams can never leave a stale highlight or label.
+
+**Re-calibrating a map.** Overlay coordinates are image pixels, so a new image is safe only
+if (1) its pixel size matches `width/height` in `SHA_LEVEL_3` (now enforced by a test that
+reads the PNG header), and (2) every room edge is re-measured. Room labels that disappear
+from the drawing remove the evidence for a highlight, so those places were removed rather
+than kept from memory. The browser check compared the highlight's screen box with the
+projected image pixel at 1×, 2.25× zoom + pan, and three window sizes: error 0 px.
+
+**Cache-busting a static asset.** The new image is `sha-level-3-v2.png`, not the old name:
+a browser may reuse a cached file with an unchanged URL; a new URL cannot be stale.
+
+### Review questions
+
+1. Why does `minmax(0, 35fr)` behave differently from plain `35fr` when the room name is long?
+2. The left panel and the map both use the selected exam. What would go wrong if the map
+   kept its own copy of the highlighted place in `useState`?
+3. Why were the SAS-hallway rooms removed from the map data instead of keeping their old
+   coordinates, even though the walls are still drawn in the same places?
+4. Which single test would fail if someone replaced the map PNG with a 2000×1500 version,
+   and why is that the right failure?
+5. Walk through what happens, file by file, between `publish` and a student seeing the new
+   room on screen, without restarting anything.

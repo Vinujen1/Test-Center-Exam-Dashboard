@@ -17,11 +17,17 @@ export type Resolution =
   | { kind: "unknown" } // not in the alias table at all
   | { kind: "missing" }; // the exam has no location
 
-/** "  sha   356 " -> "SHA 356". Letters and digits only; everything else is a space. */
+/**
+ * "  sha   356 " -> "SHA 356", "sha356" -> "SHA 356". Letters and digits only; everything
+ * else is a space; a space between letters and a following number. Identical to
+ * backend/app/schedule/locations.py normalize_alias.
+ */
 export function normalizeAlias(text: string): string {
   return text
     .toUpperCase()
     .replace(/[^A-Z0-9]+/g, " ")
+    .replace(/([A-Z])(?=[0-9])/g, "$1 ")
+    .replace(/ +/g, " ")
     .trim();
 }
 

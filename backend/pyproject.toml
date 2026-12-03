@@ -26,6 +26,18 @@ dev = [
     "mypy>=1.11",
     "types-openpyxl",   # type stubs so mypy --strict can check openpyxl usage
 ]
+# Phase 7B: Microsoft Entra sign-in for the STAFF app (docs/authentication.md).
+# Optional until the EntraProvider is built and IT approves it; the kiosk never needs it.
+# Install with: pip install -e ".[dev,entra]"
+# msal 1.39.0: behaviour verified 2026-12-01 (tests/test_msal_behaviour.py). It runs the
+# sign-in flow but does NOT validate the ID token; PyJWT does that, against Microsoft's
+# published signing keys (tests/test_id_token_validation.py). PyJWT is already an msal
+# dependency; it is declared here because our code will import it directly.
+# Re-run both test files before raising either lower bound.
+entra = [
+    "msal>=1.39.0,<2.0",
+    "PyJWT[crypto]>=2.15.1,<3.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["app*", "devtools*"]

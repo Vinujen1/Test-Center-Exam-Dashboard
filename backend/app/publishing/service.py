@@ -32,7 +32,7 @@ import re
 import shutil
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -55,11 +55,14 @@ from app.publishing.fsutil import (
 from app.publishing.lock import PublicationLock
 from app.publishing.models import (
     ActivePointer,
+    DatedHead,
     DraftRecord,
     DraftState,
+    ImportLedger,
     IssueEntry,
     LocationEntry,
     Rejection,
+    ScheduleComparison,
     ValidationSummary,
     VersionRecord,
 )
@@ -129,11 +132,16 @@ class PublishingService:
         clock: Callable[[], datetime] | None = None,
         lock_timeout: float = 10.0,
         aliases_path: Path = KNOWN_LOCATIONS_FILE,
+        significant_drop_ratio: float = 0.5,
     ) -> None:
         self.paths = PublishPaths(data_dir)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock_timeout = lock_timeout
         self._aliases_path = aliases_path
+        # A draft with fewer than (1 - ratio) x the active schedule's exam entries needs an
+        # explicit acknowledgement to publish (guards against a half-copied export). Counts,
+        # not student overlap: each exam day is its own schedule with different students.
+        self._drop_ratio = significant_drop_ratio
 
     # ------------------------------------------------------------------ helpers
     def _lock(self) -> PublicationLock:
@@ -148,6 +156,18 @@ class PublishingService:
             "actor": actor.record().model_dump(),
         }
         append_json_line(self.paths.audit, entry | fields)
+
+    def import_status(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Recent incoming-folder import outcomes, newest first (non-sensitive)."""
+        try:
+            ledger = read_model(self.paths.import_ledger, ImportLedger)
+        except FileNotFoundError:
+            return []
+        except MetadataError:
+            logger.warning("Import ledger unreadable")
+            return []
+        entries = sorted(ledger.entries.values(), key=lambda e: e.at, reverse=True)
+        return [e.model_dump(mode="json", exclude={"mtime_ns"}) for e in entries[:limit]]
 
     def record_event(self, event: str, actor: Actor, **fields: str) -> None:
         """Public audit hook for callers (e.g. the staff API logs denied attempts)."""
@@ -236,16 +256,40 @@ class PublishingService:
         return out
 
     def list_versions(self) -> list[VersionRecord | str]:
-        out: list[VersionRecord | str] = []
+        """Publication history, newest first, in a DETERMINISTIC order.
+
+        Version ids only have one-second resolution (plus a random suffix), so ordering by
+        id alone is random for versions published in the same second. Records are ordered
+        by published_at (strictly increasing, see _next_publish_time), then version_id as a
+        final tie-break. A damaged entry is returned as its id, after all readable ones.
+        """
+        records: list[VersionRecord] = []
+        damaged: list[str] = []
         for version_id in self._ids(self.paths.versions, VERSION_ID):
             try:
-                out.append(self.get_version(version_id))
+                records.append(self.get_version(version_id))
             except (MetadataError, NotFoundError):
-                out.append(version_id)
-        return out
+                damaged.append(version_id)
+        records.sort(key=lambda v: (v.published_at, v.version_id), reverse=True)
+        return [*records, *damaged]
+
+    def _next_publish_time(self) -> datetime:
+        """The clock, but always LATER than every existing version (call under the lock).
+
+        Guarantees publication order is recorded even if two publishes land on the same
+        clock tick (Windows clocks can be coarse) or the system clock steps backwards.
+        """
+        now = self._clock()
+        latest = max(
+            (v.published_at for v in self.list_versions() if not isinstance(v, str)),
+            default=None,
+        )
+        if latest is not None and now <= latest:
+            now = latest + timedelta(microseconds=1)
+        return now
 
     # ------------------------------------------------------------------ stage + validate
-    def stage(self, source: str | Path, actor: Actor) -> DraftRecord:
+    def stage(self, source: str | Path, actor: Actor, *, via: str = "cli") -> DraftRecord:
         """Copy a workbook from incoming/ into a new draft, then validate it.
         The source file is only READ, never modified or moved."""
         require(actor, Permission.STAGE)
@@ -256,9 +300,11 @@ class PublishingService:
         except ScheduleRejectedError as exc:
             self._audit("stage_refused", actor, reason=exc.reason.value)
             raise SourceRejectedError(f"{exc.reason.value}: {exc.detail}") from exc
-        return self._create_draft(data, path.name, actor)
+        return self._create_draft(data, path.name, actor, via)
 
-    def stage_upload(self, data: bytes, filename: str, actor: Actor) -> DraftRecord:
+    def stage_upload(
+        self, data: bytes, filename: str, actor: Actor, *, via: str = "portal"
+    ) -> DraftRecord:
         """Phase 7A: create a draft directly from uploaded bytes (staff portal).
 
         The bytes go straight into a new draft folder named by a generated id; the
@@ -275,14 +321,22 @@ class PublishingService:
             self._audit("stage_refused", actor, reason="file_too_large")
             raise SourceRejectedError("file_too_large: the workbook is too large")
         self.paths.ensure()
-        return self._create_draft(data, filename, actor)
+        return self._create_draft(data, filename, actor, via)
 
-    def _create_draft(self, data: bytes, filename: str, actor: Actor) -> DraftRecord:
+    def find_draft_by_sha256(self, sha256: str) -> DraftRecord | None:
+        """An existing draft with exactly these bytes (duplicate-import detection)."""
+        for entry in self.list_drafts():
+            if not isinstance(entry, str) and entry.sha256 == sha256:
+                return entry
+        return None
+
+    def _create_draft(self, data: bytes, filename: str, actor: Actor, via: str) -> DraftRecord:
         now = self._clock()
         draft_id = new_id("d", now)
         record = DraftRecord(
             draft_id=draft_id,
             state=DraftState.IMPORTED,
+            source=via,
             original_filename=safe_display_name(filename),
             sha256=sha256_bytes(data),
             size_bytes=len(data),
@@ -295,7 +349,7 @@ class PublishingService:
             self.paths.draft_dir(draft_id),
             {SCHEDULE_FILE: data, DRAFT_META: meta},
         )
-        self._audit("draft_imported", actor, draft_id=draft_id, sha256=record.sha256)
+        self._audit("draft_imported", actor, draft_id=draft_id, sha256=record.sha256, via=via)
         return self.validate(draft_id, actor)
 
     def validate(self, draft_id: str, actor: Actor) -> DraftRecord:
@@ -322,6 +376,7 @@ class PublishingService:
             return updated
 
         summary, issues, truncated, locations = _details(parsed, self._aliases_path)
+        summary = summary.model_copy(update={"comparison": self.compare_with_active(parsed)})
         updated = draft.model_copy(
             update={
                 "state": DraftState.VALIDATED,
@@ -344,9 +399,56 @@ class PublishingService:
         )
         return updated
 
+    # ------------------------------------------------------------------ comparison
+    def compare_with_active(self, parsed: ParsedSchedule) -> ScheduleComparison | None:
+        """Counts of students kept / added / removed versus the active schedule.
+
+        Only counts leave this function; student numbers are compared in memory and
+        never stored. None when nothing is active or the active file cannot be read.
+        """
+        try:
+            pointer = self.read_active_pointer()
+            if pointer is None:
+                return None
+            version = self.get_version(pointer.version_id)
+            folder = self.paths.version_dir(pointer.version_id)
+            active = parse_schedule_bytes(
+                self._read_verified(folder / SCHEDULE_FILE, version.sha256)
+            )
+        except (MetadataError, NotFoundError, IntegrityError, ScheduleRejectedError, OSError):
+            logger.warning("Active schedule unavailable for comparison")
+            return None
+        old, new = set(active.index), set(parsed.index)
+        removed = len(old - new)
+        return ScheduleComparison(
+            active_version_id=pointer.version_id,
+            active_students=len(old),
+            active_records=active.assignment_count,
+            students_kept=len(old & new),
+            students_added=len(new - old),
+            students_removed=removed,
+            records_delta=parsed.assignment_count - active.assignment_count,
+            significant_drop=(
+                active.assignment_count > 0
+                and parsed.assignment_count < active.assignment_count * (1 - self._drop_ratio)
+            ),
+        )
+
     # ------------------------------------------------------------------ publish
-    def publish(self, draft_id: str, actor: Actor, reason: str = "") -> VersionRecord:
-        """Make a VALIDATED draft the active schedule. Explicit, authorised, atomic."""
+    def publish(
+        self,
+        draft_id: str,
+        actor: Actor,
+        reason: str = "",
+        *,
+        acknowledge_drop: bool = False,
+        exam_date: date | None = None,
+        activate: bool = True,
+    ) -> VersionRecord:
+        """Make a VALIDATED draft the active schedule. Explicit, authorised, atomic.
+
+        Dated automatic import only: `exam_date` tags the version with its exam day, and
+        `activate=False` stores it for a FUTURE day without making it live."""
         require(actor, Permission.PUBLISH)
         check_id(draft_id, DRAFT_ID, "draft")  # fail fast, before any filesystem access
         reason = clean_reason(reason)
@@ -357,11 +459,16 @@ class PublishingService:
             folder = self.paths.draft_dir(draft_id)
             data = self._read_verified(folder / SCHEDULE_FILE, draft.sha256)
             try:
-                parse_schedule_bytes(data)  # defence in depth: re-check the exact bytes
+                parsed = parse_schedule_bytes(data)  # defence in depth: re-check the exact bytes
             except ScheduleRejectedError as exc:
                 raise StateError(f"draft no longer validates ({exc.reason.value})") from exc
+            # Re-compare against what is active NOW (it may have changed since validation).
+            comparison = self.compare_with_active(parsed)
+            if comparison is not None and comparison.significant_drop and not acknowledge_drop:
+                self._audit("publish_held", actor, draft_id=draft_id, reason="significant_drop")
+                raise StateError("draft drops many students; acknowledgement required")
 
-            now = self._clock()
+            now = self._next_publish_time()
             version = VersionRecord(
                 version_id=new_id("v", now),
                 sha256=draft.sha256,
@@ -372,6 +479,7 @@ class PublishingService:
                 source_draft_id=draft_id,
                 summary=draft.summary,
                 locations=draft.locations,
+                exam_date=exam_date,
             )
             # 1. Immutable version folder (staged, then renamed into place).
             self._write_staged_dir(
@@ -381,7 +489,10 @@ class PublishingService:
             )
             # 2. THE COMMIT POINT: re-point active.json (atomic replace).
             previous = self._previous_version_id()
-            self._activate(version, actor, "publish", reason, previous, now)
+            if activate:
+                self._activate(version, actor, "publish", reason, previous, now)
+            if exam_date is not None:
+                self._write_dated_head(version, now)
             # 3. Book-keeping (if this fails, the publication still stands).
             atomic_write_model(
                 folder / DRAFT_META,
@@ -398,10 +509,12 @@ class PublishingService:
                 version_id=version.version_id,
                 draft_id=draft_id,
                 sha256=version.sha256,
-                previous_version_id=previous,
+                previous_version_id=previous if activate else None,
                 reason=reason,
+                exam_date=exam_date.isoformat() if exam_date else None,
+                activated=activate,
             )
-            logger.info("Published %s (previous: %s)", version.version_id, previous)
+            logger.info("Published %s (activated: %s)", version.version_id, activate)
             return version
 
     def _previous_version_id(self) -> str | None:
@@ -429,9 +542,52 @@ class PublishingService:
             action=action,
             reason=reason,
             previous_version_id=previous,
+            exam_date=version.exam_date,
         )
         atomic_write_model(self.paths.active, pointer)
         return pointer
+
+    # ------------------------------------------------------------------ dated schedules
+    def read_dated_head(self, exam_date: date) -> DatedHead | None:
+        try:
+            return read_model(self.paths.dated_head(exam_date), DatedHead)
+        except FileNotFoundError:
+            return None
+
+    def _write_dated_head(self, version: VersionRecord, now: datetime) -> None:
+        assert version.exam_date is not None  # noqa: S101 - caller checked
+        self.paths.dated.mkdir(parents=True, exist_ok=True)
+        atomic_write_model(
+            self.paths.dated_head(version.exam_date),
+            DatedHead(
+                exam_date=version.exam_date,
+                version_id=version.version_id,
+                sha256=version.sha256,
+                updated_at=now,
+            ),
+        )
+
+    def activate_scheduled(self, version_id: str, actor: Actor, reason: str) -> ActivePointer:
+        """A dated schedule's exam day has begun: make its (already published) version live."""
+        require(actor, Permission.PUBLISH)
+        check_id(version_id, VERSION_ID, "version")
+        with self._lock():
+            version, path = self.version_file(version_id)
+            self._read_verified(path, version.sha256)
+            previous = self._previous_version_id()
+            if previous == version_id:
+                raise StateError("that version is already active")
+            pointer = self._activate(
+                version, actor, "scheduled", clean_reason(reason), previous, self._clock()
+            )
+            self._audit(
+                "scheduled_activated",
+                actor,
+                version_id=version_id,
+                previous_version_id=previous,
+                exam_date=version.exam_date.isoformat() if version.exam_date else None,
+            )
+            return pointer
 
     # ------------------------------------------------------------------ rollback
     def rollback(self, version_id: str, actor: Actor, reason: str = "") -> ActivePointer:
@@ -450,6 +606,9 @@ class PublishingService:
             if previous == version_id:
                 raise StateError("that version is already active")
             pointer = self._activate(version, actor, "rollback", reason, previous, self._clock())
+            if version.exam_date is not None:
+                # Later automatic imports for that day build on what the Admin chose.
+                self._write_dated_head(version, self._clock())
             self._audit(
                 "rolled_back",
                 actor,
@@ -462,6 +621,49 @@ class PublishingService:
             return pointer
 
     # ------------------------------------------------------------------ integrity
+    # ------------------------------------------------------------------ download
+    def read_active_workbook(self, actor: Actor) -> tuple[bytes, str, str]:
+        """(bytes, display file name, version id) of the ACTIVE approved workbook.
+
+        Integrity-checked; audited. The staff API serves it only to callers with the
+        DOWNLOAD permission; the student kiosk has no route to it at all.
+        """
+        require(actor, Permission.DOWNLOAD)
+        pointer = self.read_active_pointer()
+        if pointer is None:
+            raise NotFoundError("nothing has been published")
+        version = self.get_version(pointer.version_id)
+        folder = self.paths.version_dir(pointer.version_id)
+        data = self._read_verified(folder / SCHEDULE_FILE, version.sha256)
+        self._audit("workbook_downloaded", actor, version_id=pointer.version_id)
+        return data, version.original_filename, pointer.version_id
+
+    # ------------------------------------------------------------------ retention
+    def prune_drafts(
+        self, actor: Actor, older_than_days: int, *, dry_run: bool = True
+    ) -> list[str]:
+        """Delete UNPUBLISHED drafts (and their workbook copies) older than N days.
+
+        Published versions are never touched (they are the approved history and the
+        rollback targets). Admin only. dry_run=True only lists what would be removed.
+        """
+        require(actor, Permission.PUBLISH)
+        if older_than_days < 1:
+            raise StateError("retention must be at least one day")
+        cutoff = self._clock() - timedelta(days=older_than_days)
+        doomed = [
+            d.draft_id
+            for d in self.list_drafts()
+            if not isinstance(d, str)
+            and d.state is not DraftState.PUBLISHED
+            and d.created_at < cutoff
+        ]
+        if not dry_run:
+            for draft_id in doomed:
+                shutil.rmtree(self.paths.draft_dir(draft_id))
+            self._audit("drafts_pruned", actor, count=len(doomed), older_than_days=older_than_days)
+        return doomed
+
     def verify(self) -> list[str]:
         """Check every stored file against its fingerprint. Returns problems (empty = OK)."""
         problems: list[str] = []

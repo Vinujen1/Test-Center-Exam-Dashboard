@@ -7,6 +7,7 @@ import { useEffect, type ReactNode } from "react";
 
 import { can, useSession } from "@/lib/session";
 
+import { SessionExpiryWarning } from "./SessionExpiryWarning";
 import { Loading, Notice, SECONDARY } from "./ui";
 
 const NAV = [
@@ -18,17 +19,21 @@ const NAV = [
   { href: "/rooms/", label: "Room mapping status", permission: "view" },
 ] as const;
 
-/** Every signed-in page: header, sidebar, and a guard that sends signed-out users to sign in. */
+/**
+ * Every signed-in page: header, sidebar, session warning, and a guard that sends
+ * signed-out or expired users to sign in. Page content renders ONLY while signed in, so
+ * when a session ends every screen's data is unmounted with it.
+ */
 export function PortalShell({ children }: { children: ReactNode }) {
   const { state, signOut } = useSession();
   const router = useRouter();
   const pathname = usePathname();
 
   useEffect(() => {
-    if (state.status === "signed-out") router.replace("/sign-in/");
+    if (state.status === "signed-out" || state.status === "expired") router.replace("/sign-in/");
   }, [state.status, router]);
 
-  if (state.status === "loading" || state.status === "signed-out") {
+  if (state.status === "loading" || state.status === "signed-out" || state.status === "expired") {
     return (
       <div className="p-10">
         <Loading label="Checking your sign-in…" />
@@ -97,6 +102,7 @@ export function PortalShell({ children }: { children: ReactNode }) {
         </nav>
         <main className="flex-1 p-6 md:p-8">{children}</main>
       </div>
+      <SessionExpiryWarning />
     </div>
   );
 }

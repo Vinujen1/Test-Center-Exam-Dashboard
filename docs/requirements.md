@@ -1,7 +1,8 @@
 # Requirements
 
 _Approved 2026-11-23; revised 2026-11-23 (record completeness, staff administration,
-deployment boundaries)._
+deployment boundaries); revised 2026-12-01 (staff sign-in design, local-only staff
+administration, download permission pending)._
 
 This file is the source of truth for **what** the system does. Architecture lives in
 [architecture.md](architecture.md); controls in [security.md](security.md); the
@@ -152,41 +153,91 @@ The staff portal will eventually allow:
 |---|:-:|:-:|
 | View schedules, active schedule, history | ✅ | ✅ |
 | Upload files, view validation reports and previews | ✅ | ✅ |
+| Download the active workbook (contains student data) ¹ | ✅ | ✅ |
 | Publish a schedule | | ✅ |
 | Roll back to a previous schedule | | ✅ |
 | Manage verified room mappings | | ✅ |
 
-- Entra ID **authenticates**; the administration API **independently validates** every
-  access token (signature, issuer, audience, expiry) and **authorizes** by role.
-  The UI hiding a button is never the security control.
-- No custom passwords; no credentials stored anywhere in the application or in Excel.
-- No admin login or admin feature inside the student kiosk.
-- Production Entra ID and Microsoft Graph integration are **not implemented until
-  university IT approves** them. Until then: a local staff prototype with synthetic
-  data and **test-only authentication** that cannot be enabled in production.
+¹ Staff keep the download because the Excel correction workflow depends on it
+(download active -> edit in Excel -> upload as a new draft). Restricting it to Admin is
+a **pending operational decision requiring manager approval**
+([authentication.md](authentication.md) §7).
+
+**Manual examination entry (proposed 2026-12-01, not approved).** Staff add, correct
+and remove records in the portal; changes compile to a new draft workbook through the
+same validation and Admin publishing as an upload. The active schedule is never edited
+in place. Open decisions (student names, per-record exam dates, record-level
+visibility): [manual-entry.md](manual-entry.md) §9.
+
+**Sign-in and sessions (decided 2026-12-01; design in [authentication.md](authentication.md))**
+
+- Entra ID **authenticates**; the staff app runs the sign-in **on the server**
+  (OpenID Connect authorization-code flow with PKCE, MSAL Python, confidential client),
+  checks the ID token once at sign-in (issuer, audience, expiry, nonce, tenant, roles),
+  then issues its own HttpOnly session. The staff API **authorizes** every request by
+  role. The UI hiding a button is never the security control.
+- **No Microsoft token** (ID, access or refresh) is ever given to browser JavaScript,
+  browser storage or URLs.
+- Staff sessions end after **30 minutes idle** or **8 hours** in total (proposed; IT may
+  shorten). The session ID changes at sign-in; state-changing requests need the CSRF
+  token; logout ends both the app session and the Microsoft session in that browser.
+- Initial sign-in prompt: **account selection** (`select_account`), subject to IT
+  requirements. Account selection does **not** guarantee fresh authentication; if IT
+  requires it, a sign-in frequency policy or `prompt=login` is used.
+- No custom passwords; no credentials stored in the repository, the application data or
+  Excel.
+- No admin login or admin feature inside the student kiosk; the kiosk never contacts
+  Entra.
+- Microsoft sign-in is **not enabled until university IT approves** the app
+  registration, credential, MFA and device configuration, and real student data is not
+  used until the privacy review approves it. Until then: synthetic data and
+  **test-only authentication** that cannot be enabled in production.
 
 ## 9. Deployment
 
-**Student kiosk**
+**Student exam-information station (decision 2026-11-24: laptop, not a dedicated kiosk)**
 
-- Runs locally on a university-managed Windows computer in Windows kiosk mode
-  (Assigned Access), supervised during exam periods.
-- FastAPI and the student frontend run locally, bound to `127.0.0.1`.
-- No public student website. No SQL or SQLite database.
+- Runs on a **university-managed Windows laptop** set up at the Test Centre and shared by
+  students, supervised by staff during exam periods. "Kiosk" remains the name of the
+  student application, not a dedicated device.
+- Locally hosted only: one FastAPI process bound to `127.0.0.1` serves the API and the
+  static student UI; the schedule comes from the locally published Excel workbook.
+  No Vercel, no public website, no SQL/SQLite or other database.
+- Input: the laptop's **keyboard and mouse/trackpad** (the on-screen keypad also works with
+  a mouse). Physical digit keys and Enter submit; Tab reaches every control; the map
+  accepts arrow keys, `+`, `-` and `0`.
+- **Browser in full-screen**: open `http://127.0.0.1:8000` in Edge full-screen (F11) or
+  Edge kiosk mode (`msedge --kiosk http://127.0.0.1:8000 --edge-kiosk-type=fullscreen`).
+  Verified layouts: 1920×1080, 1536×864, 1366×768 and 1280×720 browser viewports
+  (covers 1080p laptops at 100/125/150% Windows scaling). A normal window with toolbars on a
+  1366×768 laptop leaves ~657 px of height, below the side-by-side minimum (700 px); the
+  page then stacks and scrolls, which still works but is not the approved layout.
+- **Privacy on a shared laptop** (all automatic; nothing is ever stored):
+  - 60-second inactivity reset (unchanged). Mouse clicks, mouse wheel and key presses
+    count as activity; mere mouse movement does not, so a bumped trackpad cannot keep a
+    student's information on screen.
+  - The session is cleared immediately when the page is hidden: window minimised,
+    switched away from (Alt+Tab / another tab), screen locked, or page left.
+  - After sleep or a closed lid lasting longer than 60 seconds, the session ends on wake.
+- Laptop configuration (Phase 9, university IT): BitLocker, Defender, firewall (no inbound
+  access to port 8000), a standard non-admin user for students, screen-lock policy, power
+  settings that keep the laptop awake during exam sessions, and physical security
+  (cable lock) since the device is portable.
 
-**Staff administration (proposed production)**
+**Staff administration (local-only, decided 2026-12-01)**
 
-    Staff portal -> authorized admin backend -> approved SharePoint storage
-                                                      |
-                              secure kiosk synchronization (kiosk pulls)
-                                                      v
-                                                   kiosk
+    Staff portal (Edge, staff Windows account)
+        -> staff app on 127.0.0.1:8100 (sign-in, roles, audit)
+        -> local data/ folder (Excel drafts, immutable versions, active pointer)
+        -> kiosk watcher (read only, hash-checked) -> kiosk on 127.0.0.1:8000
 
-- The staff portal and its backend are a **separate security boundary** from the kiosk.
-- The kiosk's `127.0.0.1` server is **not** reachable from other computers and must
-  **never** be exposed to the network to serve staff.
-- The kiosk obtains published schedules by **pulling** from approved storage
-  (outbound only), validating them locally with the Phase 2 parser, and keeping its
-  last known good schedule offline.
-- **Dependency:** the staff portal and admin backend likely need a separate,
-  university-approved hosting environment. This must be confirmed with IT.
+- The staff portal and its backend are a **separate process and security boundary**
+  from the kiosk, on the same laptop. Neither server is reachable from other computers,
+  and neither is ever exposed to the network.
+- Schedules stay **Excel-based**: staff upload or drop workbooks, they are validated,
+  and an Admin publishes; the kiosk loads only the active, validated version.
+- Students and staff use **separate Windows accounts**; the student account cannot
+  open the staff portal (Edge policy, pending IT).
+- **Out of current scope** (optional future considerations): SharePoint / Microsoft
+  Graph storage with kiosk pull-sync, and a hosted staff server in a
+  university-approved environment.

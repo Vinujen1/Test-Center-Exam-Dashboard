@@ -35,6 +35,7 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 from openpyxl.worksheet.worksheet import Worksheet
 
+from app.schedule.locations import canonical_location, default_canonical_table
 from app.schedule.models import (
     ExamAssignment,
     IssueCategory,
@@ -81,19 +82,40 @@ REQUIRED_COLUMNS: Mapping[str, str] = MappingProxyType(
 # find an explicit room reference ("Room 345"); seat values themselves are discarded.
 OPTIONAL_COLUMNS: Mapping[str, str] = MappingProxyType({"seat": "Seat Number"})
 
-_WHITESPACE = re.compile(r"\s+")
+# Accepted header SYNONYMS per field (deterministic; compared after _normalize_header).
+# The first name of each field is the canonical one shown in reports. Deliberately
+# conservative: only names that cannot mean anything else. A bare "Room" is NOT accepted
+# (it could be the test room or the seat/room column), nor is "ID" alone. If two columns
+# map to the same field, the workbook is rejected as ambiguous (DUPLICATE_HEADER).
+HEADER_SYNONYMS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "begin": ("Begin Time", "Start Time", "Exam Start Time", "Exam Start"),
+        "end": ("End Time", "Finish Time", "Exam End Time", "Exam End"),
+        "student_number": ("Student Number", "Student ID", "Student No"),
+        "subject": ("Course", "Subject"),
+        "code": ("Code", "Course Code"),
+        "test_room": ("Test Room", "Exam Room", "Exam Location", "Test Location"),
+        "seat": ("Seat Number", "Seat", "Seat No"),
+    }
+)
+
+_NON_ALNUM = re.compile(r"[^0-9a-z]+")
 
 
 def _normalize_header(value: object) -> str | None:
-    """' student   NUMBER ' -> 'student number'. Non-text cells are not headers."""
+    """' Student   No. ' -> 'student no'. Case, spacing and punctuation never matter.
+    Non-text cells are not headers."""
     if not isinstance(value, str):
         return None
-    return _WHITESPACE.sub(" ", value).strip().casefold() or None
+    return _NON_ALNUM.sub(" ", value.casefold()).strip() or None
 
 
 _ALL_COLUMNS: Mapping[str, str] = MappingProxyType({**REQUIRED_COLUMNS, **OPTIONAL_COLUMNS})
-_COLUMN_KEYS: Mapping[str, str] = MappingProxyType(
-    {field: _normalize_header(header) or "" for field, header in _ALL_COLUMNS.items()}
+_COLUMN_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        field: frozenset(_normalize_header(name) or "" for name in HEADER_SYNONYMS[field])
+        for field in _ALL_COLUMNS
+    }
 )
 
 
@@ -159,8 +181,8 @@ def _find_header(rows: Sequence[Sequence[object]]) -> _Header:
     for row_number, row in enumerate(rows, start=1):
         normalized = [_normalize_header(cell) for cell in row]
         present = {
-            field: [i for i, h in enumerate(normalized) if h == key]
-            for field, key in _COLUMN_KEYS.items()
+            field: [i for i, h in enumerate(normalized) if h in keys]
+            for field, keys in _COLUMN_KEYS.items()
         }
         missing = [header for field, header in REQUIRED_COLUMNS.items() if not present[field]]
         if missing:
@@ -270,6 +292,8 @@ def _parse_row(
         issues.append(RowIssue(row_number, IssueCode.MISSING_COURSE_TITLE, "Code"))
 
     location = interpret_location(cells["test_room"], cells.get("seat"))  # seat column optional
+    # Deterministic room-name cleaning: known aliases -> official names ("sas" -> "SAS Hallway").
+    location = canonical_location(location, default_canonical_table())
     if location is None:
         issues.append(RowIssue(row_number, IssueCode.MISSING_TEST_ROOM, "Test Room"))
 
@@ -455,3 +479,101 @@ def _parse_sheet(sheet: ReadOnlyWorksheet | Worksheet, header: _Header) -> Parse
 
 def parse_schedule_file(path: Path) -> ParsedSchedule:
     return parse_schedule_bytes(read_schedule_bytes(path))
+
+
+# ------------------------------------------------------------------ combining (auto import)
+# The layout of a combined day schedule: the Test Centre export's own columns, in its own
+# order ("Faculty Name" is carried through; it is never read for the kiosk). "Seat Number"
+# is added only when a source has it, because it can hold a room reference.
+COMBINED_COLUMNS: tuple[str, ...] = (
+    "Begin Time",
+    "End Time",
+    "Student Number",
+    "Course",
+    "Code",
+    "Test Room",
+    "Faculty Name",
+)
+SEAT_COLUMN = "Seat Number"
+_FACULTY_KEYS = frozenset({"faculty name", "faculty"})
+
+
+@dataclass(frozen=True, slots=True)
+class CombinableRow:
+    """One lookup-able row: what the kiosk would see, plus the cells to write back out."""
+
+    row: int  # 1-based row number in its source workbook
+    student_number: str
+    assignment: ExamAssignment
+    cells: tuple[object, ...]  # COMBINED_COLUMNS order, then the seat cell
+
+
+def read_combinable_rows(data: bytes) -> tuple[CombinableRow, ...]:
+    """The rows of a workbook that can be looked up, read with EXACTLY the parser's rules
+    (same header detection, same normalisation). Rows without a valid student number are
+    left out; validate the workbook with parse_schedule_bytes first to report them."""
+    _check_archive(data)
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    except Exception as exc:  # untrusted input
+        raise ScheduleRejectedError(
+            RejectReason.CORRUPT_WORKBOOK, "the workbook could not be read"
+        ) from exc
+    try:
+        for sheet in workbook.worksheets:
+            if not isinstance(sheet, ReadOnlyWorksheet | Worksheet):
+                continue
+            top = [tuple(r) for r in sheet.iter_rows(max_row=HEADER_SEARCH_ROWS, values_only=True)]
+            try:
+                header = _find_header(top)
+            except ScheduleRejectedError as exc:
+                if exc.reason is RejectReason.DUPLICATE_HEADER:
+                    raise
+                continue
+            return _combinable_rows(sheet, header, top[header.row - 1])
+        raise ScheduleRejectedError(RejectReason.HEADER_NOT_FOUND, "no usable sheet")
+    finally:
+        workbook.close()
+
+
+def _combinable_rows(
+    sheet: ReadOnlyWorksheet | Worksheet, header: _Header, header_cells: Sequence[object]
+) -> tuple[CombinableRow, ...]:
+    faculty = next(
+        (i for i, cell in enumerate(header_cells) if _normalize_header(cell) in _FACULTY_KEYS),
+        None,
+    )
+    width = max([*header.columns.values(), faculty or 0]) + 1
+    out: list[CombinableRow] = []
+    rows = sheet.iter_rows(min_row=header.row + 1, max_col=width, values_only=True)  # type: ignore[misc]
+    for offset, raw in enumerate(rows):
+        row_number = header.row + 1 + offset
+        if row_number > MAX_SHEET_ROWS:
+            raise ScheduleRejectedError(
+                RejectReason.TOO_MANY_ROWS, f"sheet has more than {MAX_SHEET_ROWS} rows"
+            )
+        cells = {f: raw[i] if i < len(raw) else None for f, i in header.columns.items()}
+        if all(_is_blank(v) for v in cells.values()):
+            continue
+        parsed, _ = _parse_row(row_number, cells)
+        if parsed is None:
+            continue  # no valid student number: cannot be looked up, never combined
+        faculty_cell = raw[faculty] if faculty is not None and faculty < len(raw) else None
+        out.append(
+            CombinableRow(
+                row=row_number,
+                student_number=parsed.student_number,
+                assignment=parsed.assignment,
+                cells=(
+                    cells["begin"],
+                    cells["end"],
+                    parsed.student_number,  # canonical text: leading zeros can never be lost
+                    cells["subject"],
+                    cells["code"],
+                    cells["test_room"],
+                    faculty_cell,
+                    cells.get("seat"),
+                ),
+            )
+        )
+    return tuple(out)

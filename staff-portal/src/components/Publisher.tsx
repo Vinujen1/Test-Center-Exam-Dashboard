@@ -8,7 +8,7 @@ import { can, useSession } from "@/lib/session";
 import { useLoad } from "@/lib/useLoad";
 
 import { ConfirmDialog } from "./ConfirmDialog";
-import { SummaryCards } from "./DraftReport";
+import { ComparisonPanel, SummaryCards, VerdictBanner } from "./DraftReport";
 import { ACCENT, Loading, Notice, PageHeader, Panel } from "./ui";
 
 /** Publishing is a deliberate act: choose, review, (reason), confirm. Never automatic. */
@@ -17,6 +17,7 @@ export function Publisher() {
   const drafts = useLoad(api.drafts);
   const [chosen, setChosen] = useState<Draft | null>(null);
   const [reason, setReason] = useState("");
+  const [acknowledged, setAcknowledged] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,6 +36,7 @@ export function Publisher() {
   const choose = async (id: string) => {
     setError(null);
     setPublished(null);
+    setAcknowledged(false);
     try {
       setChosen(await api.draft(id));
     } catch (e) {
@@ -47,7 +49,7 @@ export function Publisher() {
     setBusy(true);
     setError(null);
     try {
-      const version = await api.publish(chosen.draft_id, reason.trim());
+      const version = await api.publish(chosen.draft_id, reason.trim(), acknowledged);
       setPublished(version);
       setChosen(null);
       setReason("");
@@ -91,7 +93,12 @@ export function Publisher() {
       {chosen?.summary ? (
         <>
           <Panel title="2. Review">
-            <SummaryCards summary={chosen.summary} locations={chosen.locations} />
+            <div className="space-y-4">
+              <VerdictBanner draft={chosen} />
+              <SummaryCards summary={chosen.summary} locations={chosen.locations} />
+              <h3 className="text-lg font-semibold">Compared with the active schedule</h3>
+              <ComparisonPanel comparison={chosen.summary.comparison} />
+            </div>
           </Panel>
           <Panel title="3. Publish">
             <label htmlFor="publish-reason" className="block font-medium">
@@ -106,7 +113,26 @@ export function Publisher() {
               className="mt-1 w-full max-w-xl rounded-xl border-2 border-otu-line px-3 py-2 focus:border-otu-blue focus:outline-none"
             />
             <p className="mt-1 text-sm text-otu-navy/70">Do not include student numbers or names.</p>
-            <button type="button" className={`${ACCENT} mt-4`} disabled={busy} onClick={() => setConfirming(true)}>
+            {chosen.summary.comparison?.significant_drop ? (
+              <label className="mt-4 flex max-w-xl items-start gap-3 rounded-xl border-2 border-amber-500 bg-amber-50 p-3">
+                <input
+                  type="checkbox"
+                  className="mt-1 h-5 w-5"
+                  checked={acknowledged}
+                  onChange={(e) => setAcknowledged(e.target.checked)}
+                />
+                <span>
+                  I have checked this file. It is <strong>much smaller</strong> than the active
+                  schedule, and that is expected.
+                </span>
+              </label>
+            ) : null}
+            <button
+              type="button"
+              className={`${ACCENT} mt-4`}
+              disabled={busy || (Boolean(chosen.summary.comparison?.significant_drop) && !acknowledged)}
+              onClick={() => setConfirming(true)}
+            >
               Publish to kiosk…
             </button>
           </Panel>

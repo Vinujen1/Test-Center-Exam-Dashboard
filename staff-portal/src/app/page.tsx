@@ -3,12 +3,44 @@
 import Link from "next/link";
 
 import { PortalShell } from "@/components/PortalShell";
-import { Badge, Loading, Notice, PageHeader, Panel, StatCard } from "@/components/ui";
+import { Badge, Loading, Notice, PageHeader, Panel, SECONDARY, StatCard } from "@/components/ui";
 import { api } from "@/lib/api";
 import { formatDateTime, shortId } from "@/lib/labels";
+import { useState } from "react";
+
+import { can, useSession } from "@/lib/session";
 import { useLoad } from "@/lib/useLoad";
 
+function DownloadActive() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const download = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.downloadActiveWorkbook();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The download failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-2">
+      <button type="button" className={SECONDARY} disabled={busy} onClick={() => void download()}>
+        {busy ? "Downloading…" : "Download current Excel"}
+      </button>
+      <p className="text-sm text-otu-navy/70">
+        To change the schedule: edit the downloaded file in Excel, save it, then upload it again
+        (or copy it into the incoming folder). The live schedule is never edited directly.
+      </p>
+      {error ? <Notice tone="bad">{error}</Notice> : null}
+    </div>
+  );
+}
+
 function Dashboard() {
+  const { state } = useSession();
   const { data, error, loading } = useLoad(api.dashboard);
   if (loading) return <Loading label="Loading the dashboard…" />;
   if (error || !data) return <Notice tone="bad" title="The dashboard could not be loaded">{error}</Notice>;
@@ -28,6 +60,7 @@ function Dashboard() {
             <p><span className="text-otu-navy/70">Version:</span> <strong title={active.version.version_id}>…{shortId(active.version.version_id)}</strong></p>
             <p><span className="text-otu-navy/70">{active.action === "rollback" ? "Restored" : "Published"}:</span> <strong>{formatDateTime(active.activated_at)}</strong> by {active.activated_by}</p>
             {active.reason ? <p><span className="text-otu-navy/70">Reason:</span> {active.reason}</p> : null}
+            <p><span className="text-otu-navy/70">Validation:</span> <strong>Passed</strong> ({active.version.summary.records} exam records, {active.version.summary.unique_students} students)</p>
           </div>
         ) : (
           <Notice tone="warn" title="No schedule is published">
@@ -35,6 +68,12 @@ function Dashboard() {
           </Notice>
         )}
       </Panel>
+
+      {active && can(state, "download") ? (
+        <Panel title="Update the schedule">
+          <DownloadActive />
+        </Panel>
+      ) : null}
 
       {counts ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

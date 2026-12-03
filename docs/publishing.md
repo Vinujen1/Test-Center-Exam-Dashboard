@@ -25,6 +25,80 @@ flowchart LR
 | Active schedule | `publish/active.json` names one version | **Yes** |
 | Previous versions | other `versions/` folders | No, unless rolled back to |
 
+## Importing from the incoming folder (no command needed)
+
+1. Copy a workbook into `data\incoming\` (File Explorer is fine).
+2. The **staff app** (`python -m app.admin`) checks the folder every few seconds while it
+   runs (`KIOSK_IMPORT_POLL_SECONDS`, default 3). A file is read only after its size and
+   timestamp have stayed the same for `KIOSK_IMPORT_SETTLE_SECONDS` (default 3) and
+   Windows no longer has it locked, so a half-copied file is never imported.
+3. It becomes a **draft** through the same validation as a portal upload. Staff see it on
+   **Validation results** (panel *Incoming folder activity*, with **Refresh**), with its
+   status: *Draft created* (ready for review, or cannot be used), *Already imported*
+   (same contents as an existing draft), or *Refused* (not a workbook, too large, a link).
+4. An **Admin** publishes it from **Publish schedule**. Nothing in the folder is ever
+   published automatically, and the active schedule is never replaced by the importer.
+
+Rules: `~$` Excel lock files, hidden files and non-`.xlsx` files are ignored; an
+unchanged file is never imported twice (`publish/import-ledger.json`); saving a new
+version of the same file imports it once more; a broken file is recorded and the
+watcher carries on. The kiosk app never watches the folder. To run the importer
+without the staff app (e.g. as its own Windows service):
+`python -m app.publishing watch` (a lock stops two importers working at once). To turn
+the staff app's watcher off: `KIOSK_STAFF_FOLDER_IMPORT=false`.
+
+## Automatic import from dated folders (trusted folder, OFF by default)
+
+**Deployment setting:** `KIOSK_AUTO_IMPORT_DATED_FOLDERS=true` (default `false`). Turn it on
+only when (1) IT has restricted **write** access to `data\incoming` to authorised Test
+Centre staff (ACLs below) and (2) the institution has approved publishing without an Admin
+review. While it is on, anyone who can write to that folder changes what students see.
+
+```
+data\incoming\2026-12-10\morning.xlsx      folder name = exam date (YYYY-MM-DD)
+data\incoming\2026-12-10\late-adds.xlsx    same date: combined with the morning file
+data\incoming\2026-12-11\day2.xlsx         a future date: stored, live on 11 Dec
+data\incoming\anything.xlsx                 NOT dated: draft for an Admin (as before)
+```
+
+What happens to each workbook in a dated folder (staff app or `watch` running):
+
+1. Waits until the copy has finished; an unchanged file is never imported twice.
+2. Validated **on its own** with the same parser as every upload (the Test Centre export
+   layout: blank row 1, headers on row 2, records from row 3; `Faculty Name` is carried
+   along). An unusable workbook is **rejected**: nothing changes.
+3. **Combined** with that day's current schedule, per student:
+
+   | New record compared with the day's schedule | Result |
+   |---|---|
+   | Identical (same course, start, end, room) | Duplicate: skipped (safe to copy a file twice) |
+   | Same course, different time or room | **Conflict** |
+   | Different course, overlapping time | **Conflict** |
+   | Anything else | Added |
+
+   **Any conflict rejects the whole file**; the schedule stays exactly as it was. Records
+   are never overwritten or removed by this workflow: to correct or remove one, use the
+   Admin-approved upload, or roll back.
+4. The combined day schedule is written as a new workbook in the same layout and goes
+   through the normal pipeline: draft, validation, **new immutable version**, atomic
+   `active.json` switch, audit entry. Every version stays available for rollback.
+5. **Today's date:** live immediately (the kiosk picks it up within ~5 s, no restart).
+   **Future date:** stored and made live when that day begins. **Past date:** refused.
+
+The kiosk serves a dated schedule **only on its date** (local time of the Test Centre
+computer). At midnight it stops serving it by itself, showing "not available, please see
+Test Centre staff", even if the staff app is not running. The next day's stored schedule
+is made live by the staff app (or `python -m app.publishing watch`) within seconds of the
+day starting, so one of them must be running for unattended operation.
+
+Who wins on the same day: the most recent action. An Admin publication or rollback made
+today is never undone by the day roll-over; a later automatic import for today goes live
+on top of the day's schedule (or of the version an Admin rolled back to).
+
+The **Validation results** page lists each dated file with its exam date and outcome:
+*Live now*, *Scheduled*, *Nothing new*, *Rejected: conflict* (with counts),
+*Rejected: date has passed*, or the validation reason.
+
 ## Commands (run from `backend/`)
 
 ```bash
@@ -48,6 +122,14 @@ limited to 200 characters and may not contain a nine-digit number.
 **Verifying the kiosk switched:** the kiosk log prints `Kiosk now serving v-...`
 within about 5 s, and `status` shows the same version id. A lookup of a synthetic
 student who exists only in the new file returns `found`.
+
+## Active development dataset (2026-11-24)
+
+The manager-supplied `Copy of Sample.xlsx` (approved sample data; the original stays
+untouched in the project root, git-ignored) was copied to `data/incoming/copy-of-sample.xlsx`
+and published as `v-20261125T020541Z-0532c9e2`. The two synthetic demo versions remain in
+`versions/` for rollback. Its validation report: 6 rows, 6 students, 0 incomplete;
+rooms: Test Center x3 and SHA 356 on the map, SAS and U Class not on the map (staff message).
 
 ## When is a restart needed?
 
@@ -91,6 +173,10 @@ icacls data\incoming /inheritance:r /grant:r "KIOSK\ExamScheduleStaff:(OI)(CI)M"
 ```
 
 - The kiosk process only **reads** `publish\`; it cannot publish even if compromised.
+- With `KIOSK_AUTO_IMPORT_DATED_FOLDERS=true`, **write access to `incoming\` becomes the
+  authorisation to publish dated schedules.** Grant Modify on `incoming\` only to the
+  accounts allowed to publish (e.g. only `ExamScheduleAdmins`), never to students or to
+  the kiosk service account.
 - Today, **write access to `publish\` is the authorisation to publish**. The CLI records
   the Windows user name as a `local-cli` actor; it is not, and does not claim to be, an
   Entra sign-in.
@@ -98,7 +184,15 @@ icacls data\incoming /inheritance:r /grant:r "KIOSK\ExamScheduleStaff:(OI)(CI)M"
 
 ## Phase 7 reuse
 
-The staff API will build an `Actor` from a validated Entra token
-(`ExamSchedule.Staff` -> view/stage/validate; `ExamSchedule.Admin` -> + publish/rollback)
-and call `PublishingService.stage/validate/publish/rollback` unchanged. Where the
-`publish\` folder lives (kiosk PC vs. SharePoint sync target) is a Phase 7C decision.
+The staff API builds an `Actor` from the signed-in session (today: development test
+identities; Phase 7B: the roles read from the Microsoft ID token at sign-in, see
+[authentication.md](authentication.md)) and calls
+`PublishingService.stage/validate/publish/rollback` unchanged:
+
+- `ExamSchedule.Staff` -> view, stage, validate, **download** the active workbook
+- `ExamSchedule.Admin` -> everything Staff can do + publish, rollback
+
+Staff keep the download because the correction workflow (download -> edit in Excel ->
+upload as a new draft) depends on it; restricting it to Admin is a pending manager
+decision. Decided 2026-12-01: the `publish\` folder stays on the Test Centre laptop.
+SharePoint sync is an optional future consideration, not current scope.

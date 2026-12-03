@@ -33,9 +33,18 @@ export function KioskApp() {
 
   // If the page is hidden or navigated away from (including into the browser's
   // back/forward cache), clear the session so it can never be restored later.
+  // On a shared laptop "hidden" also means minimised, switched away from (Alt+Tab to
+  // another tab/window), or the screen locked: the next person must see a clean screen.
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") endSession();
+    };
     window.addEventListener("pagehide", endSession);
-    return () => window.removeEventListener("pagehide", endSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", endSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [endSession]);
 
   if (state.phase === "found") {

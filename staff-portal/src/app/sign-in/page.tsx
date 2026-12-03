@@ -61,6 +61,14 @@ export default function SignInPage() {
           </div>
         </div>
         <h1 className="text-2xl font-bold">Sign in</h1>
+        {state.status === "expired" ? (
+          <div className="mt-4">
+            <Notice tone="warn" title="Your session has ended">
+              For your security you were signed out after a period of inactivity or at the end
+              of the maximum session length. Please sign in again to continue.
+            </Notice>
+          </div>
+        ) : null}
         {state.status === "not-configured" ? (
           <div className="mt-4">
             <Notice tone="bad" title="Sign-in is not available">

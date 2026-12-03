@@ -4,6 +4,8 @@
  * - The session cookie is HttpOnly: this code never sees or stores it.
  * - Every state-changing request carries the CSRF token from /auth/session.
  * - Errors become ApiError with the server's staff-friendly `detail` text.
+ * - EVERY response is reported to the session listener: 401 -> the session has ended
+ *   (one handling path for the whole portal); success -> server-side activity.
  * - Nothing is cached or written to browser storage.
  */
 
@@ -16,12 +18,45 @@ export type Summary = {
   incomplete_rows: number;
   students_needing_staff: number;
   issue_counts: Record<string, number>;
+  comparison: Comparison | null;
+};
+/** New draft vs. the active schedule. Counts only. */
+export type Comparison = {
+  active_version_id: string;
+  active_students: number;
+  active_records: number;
+  students_kept: number;
+  students_added: number;
+  students_removed: number;
+  records_delta: number;
+  significant_drop: boolean;
+};
+/** What the incoming-folder importer did with one file. */
+export type FolderImport = {
+  file: string;
+  size: number;
+  status:
+    | "draft_created"
+    | "duplicate"
+    | "refused"
+    | "error"
+    | "published"
+    | "scheduled"
+    | "no_new_records"
+    | "conflict"
+    | "past_date";
+  detail: string;
+  draft_id: string | null;
+  at: string;
+  exam_date: string | null; // automatic dated imports only (YYYY-MM-DD)
+  version_id: string | null;
 };
 export type Issue = { row: number; code: string; category: string; column: string | null };
 export type LocationUse = { label: string; exams: number; status: string };
 export type Draft = {
   draft_id: string;
   state: "imported" | "validated" | "rejected" | "published";
+  source: "folder" | "portal" | "cli" | null;
   ready_to_publish: boolean;
   original_filename: string;
   size_bytes: number;
@@ -37,8 +72,8 @@ export type Draft = {
 };
 export type DraftListItem = Pick<
   Draft,
-  "draft_id" | "state" | "ready_to_publish" | "original_filename" | "created_at"
-> & { records: number | null };
+  "draft_id" | "state" | "source" | "ready_to_publish" | "original_filename" | "created_at"
+> & { records: number | null; warnings: number; errors: number; significant_drop: boolean };
 export type Version = {
   version_id: string;
   original_filename: string;
@@ -89,6 +124,11 @@ export type Session = {
   permissions: string[];
   csrf_token: string | null;
   auth_mode: string;
+  // Remaining session lifetime in whole seconds, measured by the server (null when the
+  // caller has no cookie session). The server enforces both limits on every request.
+  idle_timeout_seconds: number | null;
+  idle_expires_in_seconds: number | null;
+  expires_in_seconds: number | null;
 };
 export type Rooms = {
   rooms: {
@@ -120,6 +160,21 @@ export function setCsrfToken(token: string | null) {
   csrfToken = token;
 }
 
+/** Set by SessionProvider. `sentAt` is when the request LEFT the browser, so the local
+ * idle estimate errs early (the server refreshed its deadline on arrival, a little later). */
+export type SessionListener = {
+  onUnauthorized: () => void;
+  onActivity: (sentAt: number) => void;
+};
+let sessionListener: SessionListener | null = null;
+export function setSessionListener(listener: SessionListener | null) {
+  sessionListener = listener;
+}
+function report(response: Response, sentAt: number) {
+  if (response.status === 401) sessionListener?.onUnauthorized();
+  else if (response.ok) sessionListener?.onActivity(sentAt);
+}
+
 type Options = {
   method?: string;
   json?: unknown;
@@ -134,6 +189,7 @@ async function request<T>(path: string, options: Options = {}): Promise<T> {
   if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
   let response: Response;
+  const sentAt = Date.now();
   try {
     response = await fetch(`/api/v1${path}`, {
       method,
@@ -145,6 +201,7 @@ async function request<T>(path: string, options: Options = {}): Promise<T> {
   } catch {
     throw new ApiError("The staff server could not be reached. Please check it is running.", 0);
   }
+  report(response, sentAt);
   if (response.status === 204) return undefined as T;
   const data: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -176,11 +233,47 @@ export const api = {
     }),
   validate: (id: string) =>
     request<Draft>(`/drafts/${encodeURIComponent(id)}/validate`, { method: "POST" }),
-  publish: (id: string, reason: string) =>
+  publish: (id: string, reason: string, acknowledgeDrop = false) =>
     request<Version>(`/drafts/${encodeURIComponent(id)}/publish`, {
       method: "POST",
-      json: { confirm: true, reason },
+      json: { confirm: true, reason, acknowledge_drop: acknowledgeDrop },
     }),
+  imports: () => request<FolderImport[]>("/imports"),
+  /**
+   * Download the ACTIVE approved workbook from the local staff API (never cached:
+   * the server sends no-store). Saved through the browser's normal download prompt.
+   */
+  downloadActiveWorkbook: async (): Promise<void> => {
+    let response: Response;
+    const sentAt = Date.now();
+    try {
+      response = await fetch("/api/v1/active/workbook", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+    } catch {
+      throw new ApiError("The staff server could not be reached. Please check it is running.", 0);
+    }
+    report(response, sentAt);
+    if (!response.ok) {
+      const data: unknown = await response.json().catch(() => null);
+      const detail =
+        data && typeof data === "object" && "detail" in data && typeof data.detail === "string"
+          ? data.detail
+          : GENERIC;
+      throw new ApiError(detail, response.status);
+    }
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "schedule.xlsx";
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url); // the file lives only in the user's Downloads folder
+  },
   active: () => request<Active | null>("/active"),
   versions: () => request<Version[]>("/versions"),
   rollback: (id: string, reason: string) =>

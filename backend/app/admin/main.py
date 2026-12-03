@@ -12,6 +12,9 @@ staff backend runs on a university-approved server and the kiosk pulls (Phase 7C
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -22,6 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app import __version__
 from app.admin import routes
 from app.admin.auth import AuthProvider, DevSessionProvider, NoAuthProvider
+from app.admin.sessions import SessionStore
 from app.api import health
 from app.config import ALLOWED_HOST_HEADERS, Settings, get_settings
 from app.publishing.backend import PublicationBackend
@@ -37,6 +41,7 @@ from app.publishing.errors import (
     SourceRejectedError,
     StateError,
 )
+from app.publishing.importer import FolderImporter
 from app.publishing.service import PublishingService
 from app.schedule import parser as parser_limits
 from app.security.headers import SecurityHeadersMiddleware
@@ -67,6 +72,11 @@ def _publishing_error(exc: PublishingError) -> tuple[int, str]:
             return 409, "That version is already the active schedule."
         if "only validated" in text:
             return 409, "Only drafts that passed validation can be published."
+        if "acknowledgement required" in text:
+            return 409, (
+                "This schedule is missing many students who are in the active schedule. "
+                "Check it, then tick the confirmation box to publish it anyway."
+            )
         return 409, "This action is not possible right now. Nothing was changed."
     if isinstance(exc, SourceRejectedError):
         code = text.split(":", 1)[0]
@@ -80,10 +90,28 @@ def _publishing_error(exc: PublishingError) -> tuple[int, str]:
     return 500, GENERIC_ERROR
 
 
+def _warn_auto_publishing(settings: Settings) -> None:
+    logger.warning(
+        "AUTOMATIC PUBLISHING is ON: workbooks copied into data/incoming/YYYY-MM-DD/ go "
+        "live without an Admin. Anyone who can write to that folder can change what "
+        "students see; it must be restricted to authorised staff (docs/publishing.md)."
+    )
+    if settings.data_dir_in_project:
+        logger.warning(
+            "The data folder is inside the project (development layout); real schedules "
+            "must use a protected folder outside it."
+        )
+
+
 def _choose_provider(settings: Settings) -> AuthProvider:
     if settings.admin_auth == "development" and settings.is_development:
         logger.warning("Staff portal: DEVELOPMENT sign-in enabled (test identities only)")
-        return DevSessionProvider()
+        return DevSessionProvider(
+            SessionStore(
+                idle_seconds=settings.staff_idle_seconds,
+                absolute_seconds=settings.staff_max_session_seconds,
+            )
+        )
     logger.warning("Staff portal: no sign-in provider configured; all staff requests refused")
     return NoAuthProvider()
 
@@ -127,11 +155,47 @@ def create_admin_app(
     auth_provider: AuthProvider | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
-    backend = publishing or PublishingService(settings.data_dir)
+    backend = publishing or PublishingService(
+        settings.data_dir, significant_drop_ratio=settings.significant_drop_ratio
+    )
     provider = auth_provider or _choose_provider(settings)
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # Incoming-folder watcher: the existing FolderImporter (drafts only, never publishes),
+    # on a background thread for as long as the staff app runs. Its file lock keeps it
+    # from clashing with a separately started `python -m app.publishing watch`.
+    importer: FolderImporter | None = None
+    if settings.staff_folder_import and isinstance(backend, PublishingService):
+        importer = FolderImporter(
+            backend,
+            settle_seconds=settings.import_settle_seconds,
+            auto_dated=settings.auto_import_dated_folders,
+        )
+        if settings.auto_import_dated_folders:
+            _warn_auto_publishing(settings)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        stop = threading.Event()
+        thread: threading.Thread | None = None
+        if importer is not None:
+            thread = threading.Thread(
+                target=importer.run_forever,
+                args=(settings.import_poll_seconds, stop),
+                name="incoming-folder-import",
+                daemon=True,  # never keeps a stopping server alive
+            )
+            thread.start()
+            logger.info("Staff portal: watching the incoming folder (drafts only)")
+        try:
+            yield
+        finally:
+            stop.set()
+            if thread is not None:
+                thread.join(timeout=10)
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
+    app.state.folder_importer = importer
     app.mount("/api", _create_api(settings, backend, provider), name="api")
     if settings.staff_portal_dist.is_dir():
         app.mount("/", StaticFiles(directory=settings.staff_portal_dist, html=True), name="portal")

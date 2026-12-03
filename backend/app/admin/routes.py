@@ -7,11 +7,13 @@ Permissions (enforced HERE, server-side, whatever the UI shows):
     VALIDATE  re-validate a draft                                    (Staff, Admin)
     PUBLISH   publish a validated draft                              (Admin)
     ROLLBACK  re-activate an earlier version                         (Admin)
+    DOWNLOAD  download the ACTIVE approved workbook                  (Staff, Admin)
 """
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Annotated
 from urllib.parse import unquote
 
@@ -34,6 +36,7 @@ from app.schedule.locations import KNOWN_LOCATIONS_FILE
 
 router = APIRouter(prefix="/v1")
 UPLOAD_PATH = "/api/v1/drafts"
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _backend(request: Request) -> PublicationBackend:
@@ -45,8 +48,8 @@ Backend = Annotated[PublicationBackend, Depends(_backend)]
 
 
 # ------------------------------------------------------------------ session
-@router.get("/auth/session", response_model=s.SessionOut)
-def session(principal: Annotated[Principal, Depends(current_principal)]) -> s.SessionOut:
+def _session_out(principal: Principal) -> s.SessionOut:
+    expiry = principal.expiry
     return s.SessionOut(
         identity=principal.identity,
         display_name=principal.display_name,
@@ -54,7 +57,17 @@ def session(principal: Annotated[Principal, Depends(current_principal)]) -> s.Se
         permissions=principal.permissions(),
         csrf_token=principal.csrf_token,
         auth_mode=principal.kind,
+        idle_timeout_seconds=expiry.idle_timeout_seconds if expiry else None,
+        idle_expires_in_seconds=expiry.idle_expires_in_seconds if expiry else None,
+        expires_in_seconds=expiry.expires_in_seconds if expiry else None,
     )
+
+
+@router.get("/auth/session", response_model=s.SessionOut)
+def session(principal: Annotated[Principal, Depends(current_principal)]) -> s.SessionOut:
+    """Who am I, and how long until my session ends. Counts as activity, like any
+    authenticated request (the portal does not poll it)."""
+    return _session_out(principal)
 
 
 @router.post("/auth/dev-login", response_model=s.SessionOut)
@@ -64,7 +77,10 @@ def dev_login(body: s.DevLoginIn, request: Request, response: Response) -> s.Ses
     if not isinstance(provider, DevSessionProvider):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
     try:
-        token, principal = provider.sign_in(body.identity)
+        # Rotation: whatever session this browser already had is ended; a new id is issued.
+        token, principal = provider.sign_in(
+            body.identity, previous_token=request.cookies.get(SESSION_COOKIE)
+        )
     except KeyError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown test identity.") from None
     response.set_cookie(
@@ -73,17 +89,11 @@ def dev_login(body: s.DevLoginIn, request: Request, response: Response) -> s.Ses
         httponly=True,  # not readable by page scripts
         samesite="strict",  # never sent on cross-site requests
         path="/",
-        max_age=8 * 60 * 60,
-        # secure=True is required in Phase 7B (HTTPS); loopback dev is plain HTTP.
+        # The browser may drop it at the absolute limit; the SERVER enforces both limits.
+        max_age=int(provider.sessions.absolute_seconds),
+        # secure=True is required if the portal is ever served over HTTPS (off loopback).
     )
-    return s.SessionOut(
-        identity=principal.identity,
-        display_name=principal.display_name,
-        roles=sorted(principal.roles),
-        permissions=principal.permissions(),
-        csrf_token=principal.csrf_token,
-        auth_mode=principal.kind,
-    )
+    return _session_out(principal)
 
 
 @router.post("/auth/logout", status_code=204)
@@ -95,7 +105,7 @@ def logout(
     provider = get_provider(request)
     if isinstance(provider, DevSessionProvider):
         provider.sign_out(request.cookies.get(SESSION_COOKIE))
-    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
 
 
 # ------------------------------------------------------------------ dashboard
@@ -175,8 +185,61 @@ async def publish(
     backend: Backend,
     principal: Annotated[Principal, Depends(require(Permission.PUBLISH))],
 ) -> s.VersionOut:
-    version = await run_in_threadpool(backend.publish, draft_id, principal.actor(), body.reason)
+    version = await run_in_threadpool(
+        lambda: backend.publish(
+            draft_id, principal.actor(), body.reason, acknowledge_drop=body.acknowledge_drop
+        )
+    )
     return s.version_out(version, version.version_id)
+
+
+# ------------------------------------------------------------------ workbook download
+@router.get("/active/workbook")
+async def download_active_workbook(
+    backend: Backend,
+    principal: Annotated[Principal, Depends(require(Permission.DOWNLOAD))],
+) -> Response:
+    """The ACTIVE approved workbook, exactly as published (integrity-checked).
+
+    Staff edit it in desktop Excel and upload it again as a NEW draft; the live file is
+    never edited in place. Served only here (staff API, loopback, signed in, DOWNLOAD
+    permission), never by the student kiosk; Cache-Control: no-store (all /api).
+    """
+    data, filename, version_id = await run_in_threadpool(
+        backend.read_active_workbook, principal.actor()
+    )
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:100] or "schedule.xlsx"
+    if not safe.lower().endswith(".xlsx"):
+        safe += ".xlsx"
+    return Response(
+        content=data,
+        media_type=XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe}"',
+            "X-Schedule-Version": version_id,
+        },
+    )
+
+
+# ------------------------------------------------------------------ folder imports
+@router.get("/imports", response_model=list[s.ImportOut])
+def imports(
+    backend: Backend, _: Annotated[Principal, Depends(require(Permission.VIEW))]
+) -> list[s.ImportOut]:
+    """What the incoming-folder importer did recently (refusals included)."""
+    return [
+        s.ImportOut(
+            file=i["file"],
+            size=i["size"],
+            status=i["status"],
+            detail=i["detail"],
+            draft_id=i.get("draft_id"),
+            at=i["at"],
+            exam_date=i.get("exam_date"),
+            version_id=i.get("version_id"),
+        )
+        for i in backend.import_status(50)
+    ]
 
 
 # ------------------------------------------------------------------ versions

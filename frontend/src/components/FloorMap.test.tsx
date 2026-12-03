@@ -1,7 +1,12 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { clampView, zoomAround } from "@/hooks/useMapView";
+
+import { SHA_LEVEL_3_PLAN } from "@/lib/map/shaLevel3";
 
 import { FloorMap, SHA_LEVEL_3 } from "./FloorMap";
 
@@ -9,18 +14,41 @@ describe("<FloorMap />", () => {
   it("shows the whole original map with a descriptive alt text and label", () => {
     render(<FloorMap />);
     const image = screen.getByRole("img", { name: /Floor map of the Shaw building, level 3/ });
-    expect(image.getAttribute("src")).toContain("sha-level-3.png");
-    expect(image.className).toContain("object-contain"); // scaled to fit, never cropped
+    expect(screen.getByTestId("floor-map-image").getAttribute("href")).toContain("sha-level-3-v2.png");
+    expect(image.getAttribute("preserveAspectRatio")).toBe("xMidYMid meet"); // fit, never stretched
     expect(screen.getByRole("figure", { name: "SHA – Level 03" })).toBeInTheDocument();
   });
 
-  it("provides an overlay layer in the image's own pixel coordinates", () => {
+  it("declares the map image's real pixel size (the overlay coordinate system)", () => {
+    // A PNG stores width and height as big-endian 32-bit integers at bytes 16-23
+    // (inside the IHDR chunk). If the image is ever replaced with a different size,
+    // this fails until the map geometry is re-measured.
+    const png = readFileSync(resolve(process.cwd(), "public", SHA_LEVEL_3.src.slice(1)));
+    expect(png.readUInt32BE(16)).toBe(SHA_LEVEL_3.width);
+    expect(png.readUInt32BE(20)).toBe(SHA_LEVEL_3.height);
+  });
+
+  it("draws the image and the overlay in ONE svg, in the image's own pixel coordinates", () => {
     render(<FloorMap />);
-    const overlay = screen.getByTestId("floor-map-overlay");
-    expect(overlay.getAttribute("viewBox")).toBe(
-      `0 0 ${SHA_LEVEL_3.width} ${SHA_LEVEL_3.height}`,
-    );
-    expect(overlay.getAttribute("preserveAspectRatio")).toBe("xMidYMid meet");
+    const svg = screen.getByTestId("floor-map-overlay");
+    const image = screen.getByTestId("floor-map-image");
+    expect(svg).toContainElement(image);
+    expect([image.getAttribute("x"), image.getAttribute("y")]).toEqual(["0", "0"]);
+    expect(image.getAttribute("width")).toBe(String(SHA_LEVEL_3.width));
+    expect(image.getAttribute("height")).toBe(String(SHA_LEVEL_3.height));
+    const { x, y, width, height } = SHA_LEVEL_3.view;
+    expect(svg.getAttribute("viewBox")).toBe(`${x} ${y} ${width} ${height}`);
+  });
+
+  it("trims only empty page border: the whole drawing and every room stays in view", () => {
+    const v = SHA_LEVEL_3.view;
+    const inView = (r: { x: number; y: number; width: number; height: number }) =>
+      r.x >= v.x && r.y >= v.y && r.x + r.width <= v.x + v.width && r.y + r.height <= v.y + v.height;
+    // Ink of the drawing (walls, labels, "Entrance to test center" text) measured 2026-11-24.
+    expect(inView({ x: 64, y: 57, width: 1349 - 64, height: 1071 - 57 })).toBe(true);
+    for (const place of SHA_LEVEL_3_PLAN.places) expect(inView(place.outline), place.id).toBe(true);
+    for (const node of SHA_LEVEL_3_PLAN.nodes) expect(inView({ ...node, width: 0, height: 0 }), node.id).toBe(true);
+    expect(v.x >= 0 && v.y >= 0 && v.x + v.width <= SHA_LEVEL_3.width && v.y + v.height <= SHA_LEVEL_3.height).toBe(true);
   });
 
   it("renders overlay elements inside the shared coordinate layer", () => {

@@ -4,8 +4,8 @@ _Last updated: Phase 2. Requirements: [requirements.md](requirements.md)._
 
 ## Decision: local modular monolith
 
-One FastAPI process on the kiosk PC, bound to `127.0.0.1`, serves both the JSON API
-(`/api/...`) and the static Next.js export (`/...`). Edge in kiosk mode opens
+One FastAPI process on the Test Centre laptop, bound to `127.0.0.1`, serves both the JSON API
+(`/api/...`) and the static Next.js export (`/...`). Edge (full-screen or kiosk mode) opens
 `http://127.0.0.1:8000`.
 
 | Considered | Why not |
@@ -71,7 +71,7 @@ frontend/src/
   hooks/           useStudentLookup, useInactivityTimer, useMapView
   lib/             api.ts (typed client + validation), copy.ts, display.ts, studentNumber.ts
   lib/map/         types, shaLevel3 (data), resolve, route, navigation, config
-frontend/public/   brand/ontario-tech-mark.png, maps/sha-level-3.png (original map)
+frontend/public/   brand/ontario-tech-mark.png, maps/sha-level-3-v2.png (map supplied 2026-11-24)
 ```
 
 ## Schedule processing (implemented, Phase 2)
@@ -247,56 +247,66 @@ reference, so a request in flight sees the old or new schedule, never a mix. The
 watcher connects them: new pointer -> hash check -> memory swap.
 
 **Separation of privilege.** The kiosk process only reads `data/publish`; only the
-staff CLI (and, later, the Entra-protected staff API) writes it. The kiosk API has no
-publishing routes.
+staff CLI and the staff portal API (Phase 7A; Microsoft sign-in planned for 7B) write
+it. The kiosk API has no publishing routes.
 
-## Two workflows, separate trust boundaries (target architecture)
+## Two workflows, separate trust boundaries (local-only, decided 2026-12-01)
+
+Both apps run on the same university-managed Test Centre laptop, as separate processes
+on separate loopback ports. They share only the local `data/` folder: staff write it
+through the publishing service, the kiosk only reads `data/publish`. Staff sign-in
+design: [authentication.md](authentication.md). Items marked *(pending IT)* are not
+approved.
 
 ```mermaid
 flowchart LR
-  subgraph KIOSK["Kiosk PC (Assigned Access) - boundary 1"]
+  subgraph LAPTOP["Test Centre laptop (university-managed)"]
     direction TB
-    E[Edge kiosk mode] -->|"127.0.0.1 only"| K[FastAPI kiosk app<br/>lookup + static UI]
-    K --> IDX[(in-memory index<br/>last known good)]
-    SY[sync job<br/>outbound only] -->|"validate with Phase 2 parser,<br/>then atomic swap"| IDX
+    subgraph KIOSK["Boundary 1: student kiosk (student Windows account)"]
+      E[Edge kiosk mode] -->|"127.0.0.1:8000"| K[Kiosk app<br/>lookup + static UI<br/>no sign-in]
+      K --> IDX[(in-memory index<br/>last known good)]
+    end
+    subgraph STAFF["Boundary 2: staff portal (staff Windows accounts)"]
+      SB[Edge] -->|"HttpOnly session cookie<br/>+ CSRF token"| AA[Staff app 127.0.0.1:8100<br/>sessions + role checks + audit]
+    end
+    DATA[(data/incoming, data/publish<br/>Excel versions + audit log)]
+    AA -->|"stage / validate / publish<br/>(PublishingService)"| DATA
+    DATA -->|"read only: watcher<br/>hash check + atomic swap"| IDX
   end
-
-  subgraph STAFFENV["University-approved staff environment - boundary 2 (TBD with IT)"]
-    direction TB
-    SP[Staff portal UI] -->|"Bearer access token"| AA[Admin API<br/>validates token + roles]
-  end
-
-  ST((Staff)) -->|"sign-in + MFA"| ENTRA[Microsoft Entra ID]
-  ENTRA -->|"token with roles claim"| SP
-  AA -->|"Graph, least privilege"| SHP[(Approved SharePoint<br/>library: versions)]
-  SY -->|"pull published schedule<br/>(Graph, Sites.Selected, cert)"| SHP
+  ST((Staff)) --> SB
   STU((Student)) --> E
+  AA <-->|"OIDC code flow + PKCE, back channel TLS<br/>(Phase 7B, pending IT)"| ENTRA[Microsoft Entra ID<br/>MFA, app roles]
 ```
 
 | Boundary | Who reaches it | How it is protected |
 |---|---|---|
-| Kiosk app (`127.0.0.1`) | Only the kiosk's own browser | Loopback bind, host allow-list, Assigned Access, supervision |
-| Admin API | Signed-in staff, from the staff portal | Entra token validation (signature, issuer, audience, expiry) + app-role checks on every endpoint |
-| SharePoint library | Admin API (write), kiosk sync (read) | Graph `Sites.Selected` on one site; certificate credentials; versioning |
-| Kiosk sync | Outbound HTTPS only | No inbound port; downloaded file goes through the same Phase 2 validation; failure keeps last known good |
+| Kiosk app (`127.0.0.1:8000`) | Only the laptop's own browser | Loopback bind, host allow-list, rate limit, response allow-list, no staff routes, staff supervision |
+| Staff app (`127.0.0.1:8100`) | Anyone on the laptop can *reach* it; only signed-in staff can *use* it | Today: development test identities only (refused outside `KIOSK_ENV=development`; default is refuse-all). Phase 7B: Microsoft sign-in on the server, HttpOnly session (30 min idle / 8 h absolute), CSRF token, origin check, `require(Permission)` on every endpoint, audit log. Edge URL blocklist for the student account *(pending IT)* |
+| `data/` folder | Staff app and CLI (write), kiosk (read `publish` only) | Windows folder ACLs ([publishing.md](publishing.md)), validation gate, immutable SHA-256-verified versions, BitLocker *(pending IT)* |
+| Microsoft Entra ID | Staff app, outbound HTTPS only | Single-tenant app registration, certificate credential, delegated `openid profile` only, "Assignment required", Conditional Access MFA *(all pending IT)* |
 
-**Why the kiosk is never contacted directly.** The kiosk server listens on loopback,
-so a staff computer cannot reach it, and opening it to the network would turn a
-locked-down appliance into a server with an attack surface. Instead, both sides meet
-at approved storage: staff *push* to SharePoint through the admin API, and the kiosk
-*pulls*. Alternatives considered:
+**Why the browser never holds a Microsoft token.** FastAPI performs the sign-in as a
+confidential client, checks the ID token once, then discards every token and issues
+its own opaque HttpOnly session cookie. No access token is needed because FastAPI is
+the only consumer. A script-injection bug in the portal therefore cannot steal a
+Microsoft token, and the existing CSRF and origin protections keep working.
 
-| Option | Why not (for now) |
+**Why the kiosk is never contacted by staff.** The kiosk listens on loopback and has
+no staff routes. Staff change what the kiosk shows only by publishing into
+`data/publish`, which the kiosk watcher verifies and loads. Opening the kiosk to the
+network, or copying files by USB/RDP, would bypass the validation gate and audit trail.
+
+**Development stand-in (Phase 7A, current).** The staff app uses a test-only provider
+with two fixed identities and synthetic data; it refuses to start unless
+`KIOSK_ENV=development`. Phase 7B adds an `EntraProvider` behind the same
+`AuthProvider` interface without changing any route or the kiosk.
+
+### Optional future considerations (out of current scope)
+
+| Option | What it would need |
 |---|---|
-| Admin endpoints on the kiosk's FastAPI, exposed on the LAN | Breaks the loopback guarantee; kiosk becomes reachable by anyone on the network |
-| Staff copy files onto the kiosk by USB / RDP | No audit trail or validation gate; error-prone; needs local admin rights |
-| Kiosk polls a staff server directly | Works, but duplicates what SharePoint versioning already provides and needs another hosted service |
-
-**Development stand-in (Phase 7A).** A separate local admin app (its own process and
-port, never mounted into the kiosk app) with synthetic data and a test-only auth
-provider that refuses to start when `KIOSK_ENV=production`. Phases 7B/7C replace the
-test provider with Entra and the local folder with SharePoint, without changing the
-kiosk.
+| SharePoint / Microsoft Graph storage, kiosk pulls published schedules | Graph `Sites.Selected` on one site, kiosk certificate, outbound sync with offline fallback (former Phase 7C) |
+| Hosted staff server in a university-approved environment | HTTPS, `Secure` cookies, revisiting loopback-only rules and the shared-workstation risks |
 
 ## Planned
 
@@ -304,6 +314,7 @@ kiosk.
   2026-11-23: the kiosk uses the active validated schedule; staff may record an
   optional exam-day date (already supported as `ActiveSchedule.exam_date`).
 - Staff portal + admin API prototype. (Phase 7A)
-- Entra ID sign-in, app roles, token validation. (Phase 7B, pending IT approval)
-- SharePoint/Graph storage and kiosk pull sync with offline fallback.
-  (Phase 7C, pending IT approval)
+- Server-side Microsoft Entra sign-in, app roles, session hardening. (Phase 7B,
+  planned in [authentication.md](authentication.md); Entra use pending IT approval)
+- ~~SharePoint/Graph storage and kiosk pull sync (Phase 7C)~~ moved to optional future
+  considerations 2026-12-01.

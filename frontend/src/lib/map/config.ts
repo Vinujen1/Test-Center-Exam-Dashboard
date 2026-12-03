@@ -7,3 +7,4 @@
  * Never enable it for a build students use. Default: off.
  */
 export const MAP_REVIEW_MODE = process.env.NEXT_PUBLIC_MAP_REVIEW_MODE === "true";
+

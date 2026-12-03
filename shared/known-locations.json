@@ -1,0 +1,34 @@
+{
+  "_comment": "Spreadsheet wording the SHA Level 3 map recognises (map image sha-level-3-v2.png, 2026-11-24). MUST equal the aliases in frontend/src/lib/map/shaLevel3.ts (a frontend test enforces this). The backend uses it to report unknown room assignments during validation.",
+  "map": "SHA-3",
+  "_verifiedRoutes": "Places whose walking route is confirmed (kiosk shows arrows): project owner, 2026-11-24. Must equal the map data; a frontend test enforces this.",
+  "_places": "Official display name of each place. Spreadsheet wording that matches a verified alias is cleaned to this name. Must equal the map data; a frontend test enforces this.",
+  "places": {
+    "SHA 344": "Test Centre",
+    "SHA 341": "SHA 341",
+    "SAS HALLWAY": "SAS Hallway",
+    "SHA 362": "SHA 362",
+    "SHA 360": "SHA 360",
+    "SHA 358": "SHA 358",
+    "SHA 356": "SHA 356",
+    "SHA 361": "SHA 361",
+    "SHA 359": "SHA 359",
+    "SHA 357": "SHA 357"
+  },
+  "verifiedRoutes": ["SHA 341", "SHA 344", "SAS HALLWAY", "SHA 356", "SHA 357", "SHA 358", "SHA 359", "SHA 360", "SHA 361", "SHA 362"],
+  "aliases": [
+    { "text": "SHA 344", "placeId": "SHA 344", "verified": true },
+    { "text": "SHA 341", "placeId": "SHA 341", "verified": true },
+    { "text": "SHA 362", "placeId": "SHA 362", "verified": true },
+    { "text": "SHA 360", "placeId": "SHA 360", "verified": true },
+    { "text": "SHA 358", "placeId": "SHA 358", "verified": true },
+    { "text": "SHA 356", "placeId": "SHA 356", "verified": true },
+    { "text": "SHA 361", "placeId": "SHA 361", "verified": true },
+    { "text": "SHA 359", "placeId": "SHA 359", "verified": true },
+    { "text": "SHA 357", "placeId": "SHA 357", "verified": true },
+    { "text": "TEST CENTER", "placeId": "SHA 344", "verified": true },
+    { "text": "TEST CENTRE", "placeId": "SHA 344", "verified": true },
+    { "text": "SAS HALLWAY", "placeId": "SAS HALLWAY", "verified": true },
+    { "text": "SAS", "placeId": "SAS HALLWAY", "verified": true }
+  ]
+}

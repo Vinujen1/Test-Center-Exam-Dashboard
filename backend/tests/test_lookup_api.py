@@ -141,7 +141,8 @@ def test_multiple_exams_sorted_by_start(api: TestClient) -> None:
     exams = body["exams"]
     assert isinstance(exams, list)
     assert [e["start_time"] for e in exams] == ["09:00", "14:00"]
-    assert exams[1]["location"] == {"area": "SAS", "room": "Room 345"}
+    # "SAS" is cleaned to the official area name; the room reference is kept.
+    assert exams[1]["location"] == {"area": "SAS Hallway", "room": "Room 345"}
     assert body["needs_staff"] is False
 
 

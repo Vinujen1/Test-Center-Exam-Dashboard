@@ -8,7 +8,7 @@ accommodation, faculty or comment: there is nowhere to put them.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,6 +27,11 @@ class SessionOut(_Out):
     permissions: list[str]
     csrf_token: str | None
     auth_mode: str
+    # Remaining lifetime in whole seconds (None when the caller has no cookie session).
+    # Seconds, not timestamps: the portal never needs its clock to match the server's.
+    idle_timeout_seconds: int | None = None
+    idle_expires_in_seconds: int | None = None
+    expires_in_seconds: int | None = None
 
 
 class DevLoginIn(_Out):
@@ -38,6 +43,34 @@ class ConfirmIn(_Out):
 
     confirm: Literal[True]
     reason: str = Field(default="", max_length=200)
+    # Publishing only: confirms a draft that is missing many active students was checked.
+    acknowledge_drop: bool = False
+
+
+class ComparisonOut(_Out):
+    """Draft vs. active schedule. Counts only."""
+
+    active_version_id: str
+    active_students: int
+    active_records: int
+    students_kept: int
+    students_added: int
+    students_removed: int
+    records_delta: int
+    significant_drop: bool
+
+
+class ImportOut(_Out):
+    """One incoming-folder import outcome (no file contents)."""
+
+    file: str
+    size: int
+    status: str
+    detail: str
+    draft_id: str | None
+    at: datetime
+    exam_date: date | None = None  # dated (automatic) imports only
+    version_id: str | None = None  # dated imports that produced a version
 
 
 class SummaryOut(_Out):
@@ -49,6 +82,7 @@ class SummaryOut(_Out):
     incomplete_rows: int
     students_needing_staff: int
     issue_counts: dict[str, int]
+    comparison: ComparisonOut | None = None
 
 
 class IssueOut(_Out):
@@ -72,6 +106,7 @@ class RejectionOut(_Out):
 class DraftOut(_Out):
     draft_id: str
     state: str
+    source: str | None
     ready_to_publish: bool
     original_filename: str
     size_bytes: int
@@ -89,10 +124,14 @@ class DraftOut(_Out):
 class DraftListItem(_Out):
     draft_id: str
     state: str
+    source: str | None
     ready_to_publish: bool
     original_filename: str
     created_at: datetime
     records: int | None
+    warnings: int  # incomplete rows + unknown/unverified rooms + review issues
+    errors: int  # rows excluded (no valid student number)
+    significant_drop: bool
 
 
 class VersionOut(_Out):
@@ -205,6 +244,7 @@ def draft_out(d: DraftRecord) -> DraftOut:
     return DraftOut(
         draft_id=d.draft_id,
         state=d.state.value,
+        source=d.source,
         ready_to_publish=d.state.value == "validated",
         original_filename=d.original_filename,
         size_bytes=d.size_bytes,
@@ -223,14 +263,33 @@ def draft_out(d: DraftRecord) -> DraftOut:
 
 
 def draft_list_item(d: DraftRecord) -> DraftListItem:
+    summary = d.summary
+    unmapped = sum(loc.exams for loc in d.locations if loc.status in ("unknown", "unverified"))
     return DraftListItem(
         draft_id=d.draft_id,
         state=d.state.value,
+        source=d.source,
         ready_to_publish=d.state.value == "validated",
         original_filename=d.original_filename,
         created_at=d.created_at,
-        records=d.summary.records if d.summary else None,
+        records=summary.records if summary else None,
+        warnings=(
+            summary.incomplete_rows
+            + sum(n for code, n in summary.issue_counts.items() if code in _REVIEW_CODES)
+            + unmapped
+            if summary
+            else 0
+        ),
+        errors=summary.unmatchable_rows if summary else 0,
+        significant_drop=bool(
+            summary and summary.comparison and summary.comparison.significant_drop
+        ),
     )
+
+
+_REVIEW_CODES = frozenset(
+    {"duplicate_row", "conflicting_records", "overlapping_exams", "end_not_after_start"}
+)
 
 
 def version_out(v: VersionRecord, active_id: str | None) -> VersionOut:

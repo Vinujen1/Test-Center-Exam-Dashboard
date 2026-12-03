@@ -106,7 +106,7 @@ def test_record_contents(tmp_path: Path) -> None:
 def test_sas_room_in_seat_column_becomes_room_reference(tmp_path: Path) -> None:
     rows = [_row(test_room="SAS", seat="Room 345"), *_healthy_rows()[1:]]
     record = parse_schedule_file(_write(tmp_path, rows)).index[str(STUDENT_A)]
-    assert record.assignments[0].location == ExamLocation("SAS", "Room 345")
+    assert record.assignments[0].location == ExamLocation("SAS Hallway", "Room 345")
 
 
 def test_float_student_numbers_match(tmp_path: Path) -> None:
@@ -149,7 +149,7 @@ def test_columns_found_by_name_not_position(tmp_path: Path) -> None:
                "Seat Number"]  # fmt: skip
     data = [headers, ["SAS", "1020U X", "MATH", STUDENT_A, time(12), time(9), "Room 345"]]
     record = parse_schedule_file(_write_raw(tmp_path, data)).index[str(STUDENT_A)]
-    assert record.assignments[0].location == ExamLocation("SAS", "Room 345")
+    assert record.assignments[0].location == ExamLocation("SAS Hallway", "Room 345")
     assert record.assignments[0].start == time(9)
 
 
@@ -166,7 +166,7 @@ def test_seat_number_column_is_optional(tmp_path: Path) -> None:
     data = [headers, [time(9), time(12), STUDENT_A, "MATH", "1020U Calculus II", "SAS"]]
     parsed = parse_schedule_file(_write_raw(tmp_path, data))
     assignment = parsed.index[str(STUDENT_A)].assignments[0]
-    assert assignment.location == ExamLocation("SAS")  # no room reference available
+    assert assignment.location == ExamLocation("SAS Hallway")  # no room reference available
     assert parsed.issues == ()
 
 

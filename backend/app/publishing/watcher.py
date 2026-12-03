@@ -11,14 +11,23 @@ file, active.json, every few seconds (KIOSK_PUBLISH_POLL_SECONDS, default 5):
                                      X until active.json names a different version
 
 So publishing never requires a restart, and a bad or tampered file can never replace a
-good schedule. At startup the same check runs once, which is how the last published
-(known-good) schedule survives restarts.
+good schedule.
+
+Dated schedules (automatic import from data/incoming/YYYY-MM-DD/) carry an exam date in
+active.json. The kiosk serves such a schedule ONLY on that local date: from midnight on it
+withdraws it by itself (lookups answer "not available, see staff"), even if the staff app
+that would activate the next day's schedule is not running.
+
+At startup the same check runs once, which is how the last published (known-good)
+schedule survives restarts.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from datetime import date
 from enum import StrEnum
 
 from app.publishing.errors import IntegrityError, PublishingError
@@ -34,15 +43,22 @@ class SyncResult(StrEnum):
     UNCHANGED = "unchanged"
     LOADED = "loaded"
     FAILED = "failed"
+    EXPIRED = "expired"  # a dated schedule whose exam day is not today: not served
 
 
 class PublicationWatcher:
     def __init__(
-        self, service: PublishingService, store: ScheduleStore, *, interval: float
+        self,
+        service: PublishingService,
+        store: ScheduleStore,
+        *,
+        interval: float,
+        today: Callable[[], date] = date.today,  # LOCAL date of the Test Centre computer
     ) -> None:
         self._service = service
         self._store = store
         self._interval = interval
+        self._today = today
         self._loaded: str | None = None
         self._failed: str | None = None
 
@@ -58,6 +74,12 @@ class PublicationWatcher:
             return SyncResult.FAILED
         if pointer is None:
             return SyncResult.NONE
+        if pointer.exam_date is not None and pointer.exam_date != self._today():
+            if self._loaded is not None or self._store.active is not None:
+                self._store.unload("exam day is over")
+                logger.info("Dated schedule %s is not for today; not served", pointer.version_id)
+            self._loaded = None
+            return SyncResult.EXPIRED
         if pointer.version_id in (self._loaded, self._failed):
             return SyncResult.UNCHANGED
 

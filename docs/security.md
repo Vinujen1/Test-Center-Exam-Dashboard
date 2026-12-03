@@ -1,6 +1,6 @@
 # Security & Privacy
 
-_Last updated: Phase 2._
+_Last updated: 2026-12-01 (Phase 7B steps 1-2: staff session hardening and expiry UI; plan in [authentication.md](authentication.md))._
 
 ## Implemented controls
 
@@ -50,19 +50,78 @@ _Last updated: Phase 2._
 | No student data in metadata, audit log, CLI output or kiosk log | whole package | privacy tests; live log check |
 | Kiosk only reads `data/publish`; no publishing API routes | `main.py`, `watcher.py` | `test_kiosk_api_exposes_no_publishing_endpoints` |
 | Student number canonicalised by one rule (ASCII `[0-9]{9}` only) | `normalize_student_number` | `test_schedule_normalize.py` |
+| **Phase 7A** Staff app is a separate process/port; kiosk has no staff routes | `app/admin/main.py` | `test_admin.py` |
+| Staff sign-in fails closed: default provider refuses every request (503); test identities only with `KIOSK_ENV=development` | `admin/auth.py`, `config.py` | `test_default_configuration_refuses_every_staff_request`, `test_development_sign_in_is_refused_outside_development` |
+| **Phase 7B step 1** Server-side sessions (any sign-in provider): new 256-bit random ID at every sign-in (any earlier session in that browser is ended: no session fixation); only SHA-256 of the ID stored; HttpOnly + SameSite=Strict cookie | `admin/sessions.py` `SessionStore`, `DevSessionProvider` | `test_sessions.py`, `test_sign_in_rotates_the_session_id`, `test_planted_session_id_is_never_promoted` |
+| 30-minute idle timeout and 8-hour absolute lifetime, checked on the server for every authenticated request; activity never extends the absolute limit; monotonic clock that keeps counting during sleep; expired sessions refused AND deleted; values configurable within safe bounds (`KIOSK_STAFF_IDLE_MINUTES` 1-120, `KIOSK_STAFF_MAX_SESSION_HOURS` 1-12, idle <= absolute) | `SessionStore`, `config.py` | `test_sessions.py`; `test_session_expires_after_30_minutes_idle`, `test_session_ends_after_8_hours_despite_continuous_activity` |
+| Session API reports remaining lifetime as whole seconds (never timestamps) | `SessionOut` | `test_valid_dev_login_reports_session_expiry` |
+| **Phase 7B step 2** A request that fails CSRF does not refresh the idle deadline (session checked, then CSRF, then activity recorded) | `current_principal`, `SessionStore.peek` | `test_failed_csrf_does_not_extend_the_idle_deadline`, `test_peek_validates_without_recording_activity` |
+| Expired or unknown session cookies are deleted by the server (401 + `Set-Cookie` max-age=0, same attributes); logout deletes it too | `_not_signed_in`, `logout` | `test_expired_session_cookie_is_cleared`, `test_unknown_session_cookie_is_cleared`, `test_logout_clears_the_cookie`; live browser check |
+| Portal warns 2 minutes before the idle deadline; "Stay signed in" is one authenticated request (server caps it at the 8-hour limit); at the 8-hour limit only "Sign out now" / "OK" are offered | `SessionExpiryWarning`, `SessionProvider` | `SessionExpiry.test.tsx`; `test_stay_signed_in_refreshes_idle_but_cannot_pass_the_absolute_limit`; live browser check |
+| Session end (local deadline, any 401 from any API call incl. workbook download, sign-out) clears the CSRF token and unmounts every protected screen's data; user lands on sign-in with a "session has ended" message | `api.ts` session listener, `SessionProvider`, `PortalShell`, sign-in page | `SessionExpiry.test.tsx`, `api.test.ts`, `SignInPage.test.tsx`; live browser check |
+| CSRF token on every state-changing staff request; Origin / `Sec-Fetch-Site` check; body-size limits | `current_principal`, `request_guards.py` | `test_admin.py` |
+| Roles assigned by the server; `require(Permission)` on every data endpoint; refusals audited | `admin/routes.py`, `publishing/auth.py` | `test_admin.py`, `test_excel_management.py` |
+
+| **Trusted-folder automatic import** is opt-in (`KIOSK_AUTO_IMPORT_DATED_FOLDERS`, default off) and logs a warning when on; undated files always stay on the Admin draft workflow | `config.py`, `admin/main.py`, `importer.py` | `test_dated_folders_are_ignored_unless_enabled`, `test_folder_watcher_publishes_dated_files_once_and_drafts_root_files` |
+| Automatic import never overwrites: a conflicting record rejects the whole file; invalid files change nothing; every change is a new immutable, rollback-able version through the normal publish path | `publishing/autoimport.py` | `test_auto_import.py` (24 tests, incl. a mutation check of the conflict rule) |
+| A dated schedule is served by the kiosk only on its own date (withdrawn at midnight without the staff app) | `watcher.py` | `test_kiosk_stops_serving_a_dated_schedule_when_its_day_is_over` |
+
+## Planned controls (Phase 7B, not implemented)
+
+Design and status labels: [authentication.md](authentication.md).
+
+| Control | Status |
+|---|---|
+| Server-side Microsoft sign-in (OIDC code flow + PKCE, MSAL Python, confidential client); no Microsoft token ever in browser JavaScript, storage or URLs | Decided; Entra use **pending IT** |
+| ID token validated by the app with PyJWT before any session (MSAL 1.39.0 only decodes it): signature against Microsoft's published keys, `RS256` only, exact v2 issuer for our tenant, single audience = our client ID, `exp`/`nbf`/`iat` (120 s leeway), required claims, `tid`, `ver`, nonce, at least one known role; metadata and key URL checked; no custom cryptography | Design + 51 specification tests done (authentication.md §5); PyJWT recommendation **pending review**; implementation in step 4 |
+| No staff session or cookie until every sign-in check has passed; every failure handled identically and audited by reason code only | Decided (authentication.md §5.4) |
+| Staff session limits, rotation and expiry handling | **Implemented** (steps 1-2, see above); values may be shortened by IT |
+| Single-use, short-lived Microsoft sign-in flow record | Decided (step 4) |
+| Logout ends the app session and the Microsoft session in that browser | Decided |
+| `prompt=select_account` (does **not** guarantee fresh authentication; see authentication.md §6) | Decided; **pending IT** |
+| Audit events `sign_in`, `sign_in_denied`, `sign_out`, `session_expired` (no tokens, codes or student data) | Decided |
+| Restrict full-workbook download to Admin | **Pending manager** decision; Staff keep it today |
 
 ## Known gaps (accepted for now)
 
+- **Automatic import (when enabled) moves publishing authority to the Windows folder
+  permissions on `data\incoming`**: no Admin reviews a dated file before students see
+  it. Accepted only with IT-restricted ACLs and institutional approval (both pending);
+  the setting is off by default.
+- Dated schedules use the computer's local date. A wrong system clock or time zone would
+  show the wrong day's schedule (Windows time sync is an IT requirement).
+
+- The portal's countdown is a local estimate that errs early (timed from when each
+  request was sent). The server alone decides; an early local expiry only signs the user
+  out slightly sooner.
+- Staff sessions are kept in memory: a restart of the staff app signs everyone out
+  (fails closed). There is no cap on concurrent sessions; memory is bounded by the
+  expiry limits and the sweep on every sign-in.
+- Sign-in, sign-out and expiry are not yet written to the audit log (Phase 7B step 5;
+  refused actions already are).
+
 - CSP allows `'unsafe-inline'` scripts because Next.js static export inlines bootstrap
   scripts. Low risk (no user-supplied HTML is rendered). Revisit with hashes in Phase 8.
-- Loopback traffic is plain HTTP. It never leaves the machine; HTTPS is required for
-  every off-machine connection (SharePoint/Graph, Phase 7).
+- Loopback traffic is plain HTTP. It never leaves the machine; every off-machine
+  connection (Microsoft Entra sign-in, Phase 7B) uses HTTPS. Staff session cookies
+  cannot carry the `Secure` flag on plain-HTTP loopback.
+- The staff app's loopback port is reachable by every Windows account on the laptop,
+  including the student account. Sign-in is the gate; an Edge URL blocklist for the
+  student account is a second layer (pending IT).
+- Staff (and Admin) can download the active workbook, which contains student data; the
+  file stays in that user's Downloads folder. Restricting the download to Admin is a
+  pending manager decision (authentication.md §7).
+- Shared-workstation risks of the planned confidential client (credential on the
+  device, browser sign-in residue, port squatting, host-name mismatch) are listed with
+  mitigations in authentication.md §8.
 - Uvicorn access logs record request paths. Paths never contain student data because
   the lookup is a POST body (verified, Phase 3).
 - Application INFO logs are emitted since Phase 6 (`python -m app` configures logging);
   log retention and rotation are still a Phase 9 decision.
-- Publishing authority today = Windows write access to `data/publish` (see
-  [publishing.md](publishing.md) for ACLs). Entra roles replace this in Phase 7B.
+- Publishing authority for the CLI = Windows write access to `data/publish` (see
+  [publishing.md](publishing.md) for ACLs). The staff portal uses roles; Entra app
+  roles replace the test identities in Phase 7B. The CLI stays as the proposed
+  break-glass path (pending IT).
 - Schedule copies in `data/publish` are not encrypted by the app; BitLocker (Phase 9).
 - Rate-limit state is in memory and resets on restart (acceptable: one supervised kiosk).
 - No explicit request-body size cap yet; input is bounded by the model (32 chars) and
@@ -70,17 +129,32 @@ _Last updated: Phase 2._
 - The repository's parent folder (`C:\Users\User`) contains a separate, empty Git
   repository. It is intentionally left untouched; this project has its own repo.
 
-## Requires university IT / policy approval
+## Requires university IT / policy approval (all pending)
 
-- Approval of student-number-only lookup for real records (until then: synthetic data only)
-- A university-approved hosting environment for the staff portal and admin API
-  (separate from the kiosk; the kiosk's loopback server is never exposed)
-- Entra app registration with app roles `ExamSchedule.Staff` and `ExamSchedule.Admin`,
-  role assignment process, and a Conditional Access policy enforcing MFA
-- Privacy review (Ontario FIPPA) of the displayed fields fixed in
-  [requirements.md](requirements.md) §4
-- Entra ID app registration and staff roles; SharePoint site and permissions
-- Graph `Sites.Selected` permission and a kiosk certificate
-- Kiosk PC: Assigned Access, Edge kiosk policy, BitLocker, Defender, firewall,
-  least-privilege service account
-- Log retention policy; Ontario Tech logo and brand use
+None of these is approved. Until they are: Microsoft sign-in stays disabled and only
+synthetic data is used. Full list with detail: [authentication.md](authentication.md) §10.
+
+- **Privacy:** approval of student-number-only lookup for real records; privacy review
+  (Ontario FIPPA) of the displayed fields fixed in [requirements.md](requirements.md) §4;
+  where downloaded workbooks may be stored.
+- **Entra app registration:** single tenant, Web platform, loopback redirect URI
+  (`http://localhost` allowed? which host form?), test registration for development.
+- **Application credential:** certificate (preferred) or short-lived secret; issuer,
+  rotation owner, key-file location and access.
+- **Permissions:** delegated `openid profile` only; no application permissions; admin
+  consent if required.
+- **App roles:** `ExamSchedule.Staff`, `ExamSchedule.Admin`; "Assignment required";
+  group-based assignment; role owner and access review.
+- **Conditional Access:** MFA; sign-in frequency / fresh-authentication requirement;
+  device compliance; acceptance of `prompt=select_account`; session values
+  (30 min idle / 8 h absolute proposed).
+- **Laptop (university-managed, shared; requirements.md §9):** separate student and staff
+  Windows accounts; Edge kiosk/assigned access and URL blocklist for the student account;
+  BitLocker, Defender, firewall (no inbound 8000/8100), screen-lock and power policy,
+  time sync, physical cable lock, least-privilege service accounts, folder ACLs.
+- **Network:** outbound HTTPS to `login.microsoftonline.com`.
+- **Continuity:** local CLI as break-glass publishing when Entra is unavailable.
+- **Operational (manager):** whether to restrict full-workbook download to Admin.
+- Log retention policy; Ontario Tech logo and brand use.
+- *Future only, not requested now:* SharePoint site, Graph `Sites.Selected`, kiosk
+  certificate, hosted staff environment.

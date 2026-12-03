@@ -7,7 +7,8 @@
  *
  * Safety rules enforced here (and tested):
  *   - no place  -> no highlight, no route, staff message
- *   - route only if EVERY edge and the destination approach are verified
+ *   - route only if the START (laptop at the "here" marker), EVERY edge and the
+ *     destination approach (entrance / arrival point) are verified
  *     (review mode may draw unverified routes, clearly marked, for staff only)
  *   - step-free route only if every edge is confirmed step-free
  */
@@ -37,8 +38,14 @@ export type NavigationOptions = {
   reviewMode: boolean; // NEXT_PUBLIC_MAP_REVIEW_MODE; never on for students
 };
 
-export const DIRECTIONS_PENDING =
-  "Walking directions to this room have not been verified yet. " + SEE_STAFF;
+// Shown when the room is highlighted but no verified walking route exists (manager
+// wording, 2026-11-24). Missing/unknown rooms still get SEE_STAFF.
+export const DIRECTIONS_PENDING = "Room highlighted. Ask Test Centre staff for walking directions.";
+/** Shown with a verified route (student-friendly wording, 2026-11-24). */
+export const FOLLOW_ARROWS = "Follow the orange arrows to your exam location.";
+/** Same, for an area such as the SAS Hallway (it is not a room). */
+export const areaDirectionsPending = (place: Place) =>
+  `${place.name} highlighted. Ask Test Centre staff for walking directions.`;
 export const STEP_FREE_PENDING =
   "A step-free route to this room has not been verified. " + SEE_STAFF;
 
@@ -53,21 +60,23 @@ export function planNavigation(
   }
 
   const place = resolution.place;
+  const pending = place.kind === "area" ? areaDirectionsPending(place) : DIRECTIONS_PENDING;
   const approach = plan.approaches.find((a) => a.placeId === place.id);
-  const follow = `Follow the orange arrows from the “here” marker to ${place.name}.`;
+  const follow = FOLLOW_ARROWS;
   if (!approach) {
-    return { highlight: place, route: null, routeStatus: "none", message: DIRECTIONS_PENDING };
+    return { highlight: place, route: null, routeStatus: "none", message: pending };
   }
 
   const strict = { verifiedOnly: true, stepFreeOnly: options.stepFree };
-  const verified = approach.verified
-    ? findRoute(plan, plan.startNodeId, approach.nodeId, strict)
-    : null;
+  const verified =
+    plan.startVerified && approach.verified
+      ? findRoute(plan, plan.startNodeId, approach.nodeId, strict)
+      : null;
   if (verified) {
     return { highlight: place, route: verified, routeStatus: "verified", message: follow };
   }
 
-  const pendingMessage = options.stepFree ? STEP_FREE_PENDING : DIRECTIONS_PENDING;
+  const pendingMessage = options.stepFree ? STEP_FREE_PENDING : pending;
   const pendingStatus: RouteStatus = options.stepFree ? "step-free-unverified" : "unverified";
 
   if (options.reviewMode) {

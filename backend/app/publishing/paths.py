@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from app.publishing.errors import InvalidIdError, SourceRejectedError
@@ -28,6 +28,8 @@ from app.publishing.errors import InvalidIdError, SourceRejectedError
 SCHEDULE_FILE = "schedule.xlsx"
 DRAFT_ID = re.compile(r"d-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 VERSION_ID = re.compile(r"v-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+# data/incoming/YYYY-MM-DD/: the folder name IS the exam date (the workbook has no date).
+DATED_FOLDER = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9 ._()-]")
 MAX_DISPLAY_NAME = 100
 
@@ -82,8 +84,24 @@ class PublishPaths:
     def lock(self) -> Path:
         return self.publish / ".publish.lock"
 
+    @property
+    def import_ledger(self) -> Path:
+        return self.publish / "import-ledger.json"
+
+    @property
+    def import_lock(self) -> Path:
+        return self.publish / ".import.lock"
+
+    @property
+    def dated(self) -> Path:
+        """publish/dated/YYYY-MM-DD.json: the newest version for each exam day."""
+        return self.publish / "dated"
+
+    def dated_head(self, exam_date: date) -> Path:
+        return self.dated / f"{exam_date.isoformat()}.json"
+
     def ensure(self) -> None:
-        for folder in (self.incoming, self.drafts, self.versions):
+        for folder in (self.incoming, self.drafts, self.versions, self.dated):
             folder.mkdir(parents=True, exist_ok=True)
 
     def draft_dir(self, draft_id: str) -> Path:

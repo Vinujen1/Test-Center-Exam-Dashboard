@@ -506,11 +506,90 @@ describe("session clearing", () => {
     expect(screen.getByRole("timer")).toHaveTextContent("0:56");
     await advance(55_000);
     expect(screen.getByRole("timer")).toHaveTextContent("0:01");
-    expect(screen.getByText("Touch the screen to keep viewing.")).toBeInTheDocument();
+    expect(screen.getByText("Touch to keep viewing.")).not.toHaveClass("invisible");
     await advance(1_000);
 
     expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(NUMBER);
+  });
+
+  it("shows the 10-second warning without adding or moving anything in the header", async () => {
+    // Regression: the warning used to be an EXTRA line under the countdown. It made the
+    // header taller (branding re-centred, map pushed down) and, on narrow iPads, wrapped
+    // the timer onto a second row. Now it swaps with the label in one grid cell.
+    // jsdom has no layout, so this checks the structure that guarantees stability;
+    // pixel positions were verified in a real browser at laptop and iPad sizes.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+    const header = document.querySelector("header") as HTMLElement;
+    const shape = () => Array.from(header.querySelectorAll("*"), (el) => el.tagName).join(",");
+    const label = () => screen.getByText("Returning to Check-In in");
+    const warning = () => screen.getByText("Touch to keep viewing.");
+    const live = () => header.querySelector('[aria-live="polite"]') as HTMLElement;
+
+    await advance(49_000);
+    expect(screen.getByRole("timer")).toHaveTextContent("0:11");
+    const shapeAt11 = shape();
+    const timerAt11 = screen.getByRole("timer");
+    const textsAt11 = Array.from(timerAt11.parentElement!.querySelectorAll("p"));
+    // 0:11 -> 0:10 first: the header must keep exactly the same elements.
+    await advance(1_000);
+    expect(screen.getByRole("timer")).toHaveTextContent("0:10");
+    expect(shape()).toBe(shapeAt11);
+    expect(Array.from(timerAt11.parentElement!.querySelectorAll("p"))).toEqual(textsAt11);
+
+    const before = { label: label(), warning: warning(), timer: screen.getByRole("timer") };
+    // Both texts share one grid cell, so the cell never changes size when they swap.
+    for (const text of [label(), warning()]) {
+      expect(text).toHaveClass("col-start-1", "row-start-1", "text-lg", "leading-tight");
+      expect(text.parentElement).toHaveClass("grid");
+    }
+
+    for (const [ms, shown] of [
+      [0, "0:10"],
+      [1_000, "0:09"],
+      [8_000, "0:01"],
+    ] as const) {
+      await advance(ms);
+      expect(screen.getByRole("timer")).toHaveTextContent(shown);
+      expect(shape()).toBe(shapeAt11); // no element added, removed or reordered
+      expect(label()).toBe(before.label); // same nodes: nothing re-mounted
+      expect(warning()).toBe(before.warning);
+      expect(screen.getByRole("timer")).toBe(timerAt11);
+      expect(label()).toHaveClass("invisible");
+      expect(warning()).not.toHaveClass("invisible");
+      // The screen-reader warning is unchanged.
+      expect(live()).toHaveTextContent(
+        "Less than ten seconds left. Touch the screen to keep viewing your exam.",
+      );
+    }
+
+    await advance(1_000); // 0:00: the original session reset still happens
+    expect(screen.getByRole("heading", { name: "Welcome to the Test Centre" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(NUMBER);
+  });
+
+  it("before the last ten seconds shows only the label, with the warning's space reserved", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+    await advance(49_000);
+    expect(screen.getByRole("timer")).toHaveTextContent("0:11");
+    expect(screen.getByText("Returning to Check-In in")).not.toHaveClass("invisible");
+    expect(screen.getByText("Touch to keep viewing.")).toHaveClass("invisible");
+    expect(document.querySelector('[aria-live="polite"]')).toHaveTextContent("");
+  });
+
+  it("keeps the countdown digits the same width from 1:00 to 0:00", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(found([MATH]))));
+    render(<KioskApp />);
+    await lookUp();
+    const timer = screen.getByRole("timer");
+    expect(timer).toHaveClass("tabular-nums"); // equal-width digits
+    expect(timer).toHaveTextContent(/^\d:\d\d$/); // always m:ss, never "9" or "0:9"
+    await advance(51_000);
+    expect(timer).toHaveTextContent(/^0:09$/);
   });
 
   it("any touch or key press restarts the countdown", async () => {

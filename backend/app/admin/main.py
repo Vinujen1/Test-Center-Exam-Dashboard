@@ -11,10 +11,12 @@ staff backend runs on a university-approved server and the kiosk pulls (Phase 7C
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -43,6 +45,7 @@ from app.publishing.errors import (
 )
 from app.publishing.importer import FolderImporter
 from app.publishing.service import PublishingService
+from app.runtime import StatusFile
 from app.schedule import parser as parser_limits
 from app.security.headers import SecurityHeadersMiddleware
 from app.security.request_guards import BodySizeLimitMiddleware, OriginCheckMiddleware
@@ -173,10 +176,28 @@ def create_admin_app(
         if settings.auto_import_dated_folders:
             _warn_auto_publishing(settings)
 
+    status = StatusFile(settings, "staff")
+    portal_ok = (settings.staff_portal_dist / "index.html").is_file()
+
+    def status_fields() -> dict[str, Any]:
+        """Local status file only: flags and times, no student data, no session data."""
+        return {
+            "port": settings.admin_port,
+            "auth_mode": settings.admin_auth,
+            "portal_build_found": portal_ok,
+            "importer_enabled": importer is not None,
+            "auto_publish_dated_folders": settings.auto_import_dated_folders,
+            "importer_running": thread is not None and thread.is_alive(),
+            "importer_last_scan_at": importer.last_scan_at if importer else None,
+            "importer_last_scan_error": importer.last_scan_error if importer else None,
+        }
+
+    thread: threading.Thread | None = None
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        nonlocal thread
         stop = threading.Event()
-        thread: threading.Thread | None = None
         if importer is not None:
             thread = threading.Thread(
                 target=importer.run_forever,
@@ -186,12 +207,17 @@ def create_admin_app(
             )
             thread.start()
             logger.info("Staff portal: watching the incoming folder (drafts only)")
+        status_task = asyncio.create_task(status.run_forever(status_fields))
         try:
             yield
         finally:
+            status_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await status_task
             stop.set()
             if thread is not None:
                 thread.join(timeout=10)
+            status.write("stopped", status_fields())
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.settings = settings

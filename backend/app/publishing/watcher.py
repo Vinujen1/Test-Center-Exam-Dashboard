@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import StrEnum
 
 from app.publishing.errors import IntegrityError, PublishingError
@@ -61,12 +61,28 @@ class PublicationWatcher:
         self._today = today
         self._loaded: str | None = None
         self._failed: str | None = None
+        self.last_result: SyncResult | None = None  # for the status file (diagnostics)
+        self.last_checked_at: datetime | None = None
 
     @property
     def loaded_version(self) -> str | None:
         return self._loaded
 
     def sync_once(self) -> SyncResult:
+        try:
+            result = self._sync()
+        except OSError as exc:
+            # Transient (e.g. antivirus or a copy holding the file): keep the current
+            # schedule and try again at the next poll. Not remembered as a bad version.
+            logger.warning(
+                "Publication check could not read a file (%s); will retry", type(exc).__name__
+            )
+            result = SyncResult.FAILED
+        self.last_result = result
+        self.last_checked_at = datetime.now(UTC)
+        return result
+
+    def _sync(self) -> SyncResult:
         try:
             pointer = self._service.read_active_pointer()
         except PublishingError:

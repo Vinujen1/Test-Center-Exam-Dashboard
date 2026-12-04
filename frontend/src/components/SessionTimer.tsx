@@ -13,6 +13,13 @@ function formatCountdown(seconds: number): string {
  * role="timer" is NOT announced every second (that would be unbearable for a
  * screen-reader user). A separate polite live region speaks ONCE when the last
  * ten seconds start, telling the student how to stay.
+ *
+ * Layout stability: the header has no spare room (an extra line made it taller and
+ * re-centred the branding; on narrow iPads it wrapped the timer onto a new row). So the
+ * warning REPLACES the label in the same grid cell instead of adding a line. Both are
+ * always rendered; the cell takes the size of the larger one and the inactive one is
+ * `invisible` (visibility: hidden: keeps its space, hidden from screen readers too).
+ * The warning text must stay no wider than the label (checked in a real browser).
  */
 export function SessionTimer({ secondsLeft }: { secondsLeft: number }) {
   const warning = secondsLeft <= WARNING_SECONDS;
@@ -20,7 +27,18 @@ export function SessionTimer({ secondsLeft }: { secondsLeft: number }) {
     <div className="flex items-center gap-4 border-white/40 sm:border-l sm:pl-8">
       <TimerIcon className="h-12 w-12 shrink-0" />
       <div>
-        <p className="text-lg leading-tight">Returning to Check-In in</p>
+        <div className="grid">
+          <p
+            className={`col-start-1 row-start-1 text-lg leading-tight ${warning ? "invisible" : ""}`}
+          >
+            Returning to Check-In in
+          </p>
+          <p
+            className={`col-start-1 row-start-1 text-lg leading-tight ${warning ? "" : "invisible"}`}
+          >
+            Touch to keep viewing.
+          </p>
+        </div>
         <p
           role="timer"
           aria-label={`${secondsLeft} seconds until the screen clears`}
@@ -28,9 +46,6 @@ export function SessionTimer({ secondsLeft }: { secondsLeft: number }) {
         >
           {formatCountdown(secondsLeft)}
         </p>
-        {warning ? (
-          <p className="mt-1 text-base text-white">Touch the screen to keep viewing.</p>
-        ) : null}
       </div>
       <p className="sr-only" aria-live="polite">
         {warning ? "Less than ten seconds left. Touch the screen to keep viewing your exam." : ""}

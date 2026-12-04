@@ -25,6 +25,13 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "types-openpyxl",   # type stubs so mypy --strict can check openpyxl usage
+    "cryptography>=43,<52",  # tests build throwaway certificates in temp folders
+]
+# Phase 8: secure LAN mode (docs/https-deployment.md). Only the certificate pre-flight
+# (python -m app.tls / app.proxy) needs it; the kiosk and staff portal never import it.
+# Install with: pip install -e ".[https]"
+https = [
+    "cryptography>=43,<52",
 ]
 # Phase 7B: Microsoft Entra sign-in for the STAFF app (docs/authentication.md).
 # Optional until the EntraProvider is built and IT approves it; the kiosk never needs it.

@@ -277,7 +277,9 @@ def test_no_schedule_loaded_is_503(tmp_path: Path) -> None:
 
 
 def test_schedule_loaded_at_startup_from_settings(tmp_path: Path, schedule_file: Path) -> None:
-    settings = make_settings(frontend_dist=tmp_path / "none", schedule_path=schedule_file)
+    settings = make_settings(
+        env="development", frontend_dist=tmp_path / "none", schedule_path=schedule_file
+    )
     with TestClient(create_app(settings), base_url=KIOSK_ORIGIN) as client:
         assert _lookup(client, SINGLE)["status"] == "found"
 
@@ -287,7 +289,7 @@ def test_rejected_startup_schedule_still_starts_and_returns_503(
 ) -> None:
     bad = tmp_path / "bad.xlsx"
     bad.write_bytes(b"not a workbook")
-    settings = make_settings(frontend_dist=tmp_path / "none", schedule_path=bad)
+    settings = make_settings(env="development", frontend_dist=tmp_path / "none", schedule_path=bad)
     with TestClient(create_app(settings), base_url=KIOSK_ORIGIN) as client:
         assert client.get("/api/health").status_code == 200
         assert client.post(URL, json={"student_number": SINGLE}).status_code == 503

@@ -6,21 +6,30 @@ Defaults are secure: production mode (API docs disabled) and loopback-only bindi
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from functools import lru_cache
-from ipaddress import ip_address
+from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 
+# DNS labels: letters, digits, inner hyphens; at least two labels (checked separately).
+_HOSTNAME = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+)
+
 # Host headers the server will answer. Anything else (e.g. a DNS-rebinding
 # attacker's domain pointing at 127.0.0.1) is rejected with HTTP 400.
 ALLOWED_HOST_HEADERS: tuple[str, ...] = ("127.0.0.1", "localhost")
+
+# The STAFF portal always binds here, whatever the kiosk's host/LAN settings say.
+STAFF_BIND_HOST = "127.0.0.1"
 
 
 class Settings(BaseSettings):
@@ -35,6 +44,29 @@ class Settings(BaseSettings):
     env: Literal["development", "production"] = "production"
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1024, le=65535)
+
+    # OPTIONAL LAN MODE (student kiosk only; docs/lan-mode.md). OFF by default.
+    # When on, the STUDENT app binds to exactly this private IPv4 address (never 0.0.0.0)
+    # so iPads on an AUTHORISED network can reach it. Testing with synthetic data only:
+    # plain HTTP is not approved for real student records. The staff portal ignores it.
+    lan_enabled: bool = False
+    lan_host: str | None = None
+
+    # OPTIONAL SECURE LAN MODE (Phase 8, docs/lan-mode.md (secure LAN mode)). OFF by default.
+    # Caddy (python -m app.proxy) becomes the ONLY network-facing web service: it listens on
+    # https_bind_host:https_port with the IT-issued certificate for https_hostname and
+    # forwards to the kiosk, which stays on 127.0.0.1. Mutually exclusive with plain-HTTP
+    # LAN mode. Fails closed: every value below is required when it is on.
+    https_enabled: bool = False
+    https_hostname: str | None = None  # IT-approved DNS name, e.g. kiosk.testcentre.example.ca
+    https_bind_host: str | None = None  # the laptop's private LAN IPv4 (never 0.0.0.0)
+    https_port: int = Field(default=443, ge=1, le=65535)
+    tls_cert_file: Path | None = None  # PEM: server certificate (+ intermediates), from IT
+    tls_key_file: Path | None = None  # PEM: its UNENCRYPTED private key, from IT. Never in git.
+    caddy_exe: Path | None = None  # default: caddy.exe found on PATH
+    # Seconds the proxy waits at start-up for https_bind_host to be assigned (Wi-Fi).
+    https_wait_seconds: int = Field(default=180, ge=0, le=3600)
+
     frontend_dist: Path = PROJECT_ROOT / "frontend" / "out"
 
     # Phase 7A: the STAFF portal is a separate app/process (python -m app.admin) on its
@@ -115,14 +147,45 @@ class Settings(BaseSettings):
     lookup_max_requests: int = Field(default=30, ge=1, le=600)
     lookup_window_seconds: int = Field(default=60, ge=1, le=300)
 
+    # Operations: rotating log files and each service's status file (no student data).
+    log_dir: Path = PROJECT_ROOT / "logs"
+    log_max_bytes: int = Field(default=1_000_000, ge=10_000, le=50_000_000)
+    log_backup_count: int = Field(default=5, ge=1, le=50)
+    # LAN mode only: how long startup waits for KIOSK_LAN_HOST to be assigned (Wi-Fi may
+    # connect after Windows starts the kiosk). 0 = fail at once.
+    lan_wait_seconds: int = Field(default=180, ge=0, le=3600)
+
+    @field_validator("data_dir", "frontend_dist", "staff_portal_dist", "log_dir", "schedule_path")
+    @classmethod
+    def _relative_paths_are_relative_to_backend(cls, value: Path | None) -> Path | None:
+        """``../data`` means <project>/data whatever folder the process was started from
+        (Task Scheduler, a shortcut, another terminal). Otherwise the kiosk and the staff
+        portal could silently use DIFFERENT data folders."""
+        if value is None or value.is_absolute():
+            return value
+        return (BACKEND_DIR / value).resolve()
+
     @model_validator(mode="after")
     def _data_never_inside_served_folders(self) -> Settings:
-        """Schedule files (student data) must never be reachable as static web files."""
-        data = self.data_dir.resolve()
-        for served in (self.frontend_dist, self.staff_portal_dist):
-            root = served.resolve()
-            if data == root or data.is_relative_to(root):
-                raise ValueError("KIOSK_DATA_DIR must not overlap a folder served to browsers")
+        """Schedule files (student data) and logs must never be reachable as web files."""
+        for private, name in ((self.data_dir, "KIOSK_DATA_DIR"), (self.log_dir, "KIOSK_LOG_DIR")):
+            data = private.resolve()
+            for served in (self.frontend_dist, self.staff_portal_dist):
+                root = served.resolve()
+                if data == root or data.is_relative_to(root):
+                    raise ValueError(f"{name} must not overlap a folder served to browsers")
+        return self
+
+    @model_validator(mode="after")
+    def _schedule_override_only_for_local_development(self) -> Settings:
+        """KIOSK_SCHEDULE_PATH makes the kiosk IGNORE every publication. Never let a
+        forgotten development line do that on a real or iPad-facing kiosk."""
+        if self.schedule_path is not None and (not self.is_development or self.network_facing):
+            raise ValueError(
+                "KIOSK_SCHEDULE_PATH is a development override: it is refused unless "
+                "KIOSK_ENV=development and both KIOSK_LAN_ENABLED and KIOSK_HTTPS_ENABLED are "
+                "false. Remove it from backend/.env"
+            )
         return self
 
     @property
@@ -143,6 +206,131 @@ class Settings(BaseSettings):
                 "host must be a loopback address; the kiosk API is never exposed to the network"
             )
         return value
+
+    @field_validator("lan_host", "https_bind_host")
+    @classmethod
+    def _lan_address_must_be_private_ipv4(
+        cls, value: str | None, info: ValidationInfo
+    ) -> str | None:
+        name = info.field_name
+        if value is None or value.strip() == "":
+            return None
+        try:
+            address = ip_address(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a literal IPv4 address, e.g. 10.150.34.72") from exc
+        if not isinstance(address, IPv4Address):
+            raise ValueError(f"{name} must be an IPv4 address")
+        if address.is_unspecified or address.is_loopback:
+            raise ValueError(f"{name} must be one specific LAN address, not 0.0.0.0 or loopback")
+        if address.is_link_local or address.is_multicast or not address.is_private:
+            raise ValueError(f"{name} must be a private (RFC 1918) network address")
+        return str(address)
+
+    @field_validator("https_hostname")
+    @classmethod
+    def _hostname_must_be_one_dns_name(cls, value: str | None) -> str | None:
+        """One exact, fully qualified DNS name. No wildcards, IPs, ports or schemes: it is
+        both the name in the certificate and the only extra Host header the kiosk accepts."""
+        if value is None or value.strip() == "":
+            return None
+        name = value.strip().lower().rstrip(".")
+        try:
+            ip_address(name)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("https_hostname must be a DNS name, not an IP address")
+        if not _HOSTNAME.fullmatch(name) or len(name) > 253 or "." not in name:
+            raise ValueError(
+                "https_hostname must be one fully qualified DNS name such as "
+                "kiosk.testcentre.example.ca (letters, digits, hyphens; no wildcard, port or "
+                "https://)"
+            )
+        return name
+
+    @field_validator("tls_cert_file", "tls_key_file", "caddy_exe")
+    @classmethod
+    def _tls_paths_must_be_absolute(cls, value: Path | None) -> Path | None:
+        if value is None or str(value).strip() in {"", "."}:
+            return None
+        if not value.is_absolute():
+            raise ValueError("must be an absolute path, e.g. C:/ProgramData/TestCentre/tls/...")
+        return value
+
+    @model_validator(mode="after")
+    def _lan_mode_needs_an_address(self) -> Settings:
+        if self.lan_enabled and self.lan_host is None:
+            raise ValueError("KIOSK_LAN_ENABLED=true requires KIOSK_LAN_HOST (the laptop's LAN IP)")
+        return self
+
+    @model_validator(mode="after")
+    def _https_mode_is_complete_and_exclusive(self) -> Settings:
+        """HTTPS cannot be half-configured, and never runs beside the plain-HTTP listener.
+        File CONTENTS (PEM, key match, expiry, hostname) are checked by app.tls before
+        Caddy starts; here only what the configuration itself can prove."""
+        if not self.https_enabled:
+            return self
+        if self.lan_enabled:
+            raise ValueError(
+                "KIOSK_HTTPS_ENABLED=true requires KIOSK_LAN_ENABLED=false: the plain-HTTP LAN "
+                "listener would remain reachable beside HTTPS"
+            )
+        missing = [
+            env
+            for env, val in (
+                ("KIOSK_HTTPS_HOSTNAME", self.https_hostname),
+                ("KIOSK_HTTPS_BIND_HOST", self.https_bind_host),
+                ("KIOSK_TLS_CERT_FILE", self.tls_cert_file),
+                ("KIOSK_TLS_KEY_FILE", self.tls_key_file),
+            )
+            if val is None
+        ]
+        if missing:
+            raise ValueError(f"KIOSK_HTTPS_ENABLED=true requires {', '.join(missing)}")
+        if self.https_port in {self.port, self.admin_port}:
+            raise ValueError("KIOSK_HTTPS_PORT must differ from KIOSK_PORT and KIOSK_ADMIN_PORT")
+        project = PROJECT_ROOT.resolve()
+        for path, env in (
+            (self.tls_cert_file, "KIOSK_TLS_CERT_FILE"),
+            (self.tls_key_file, "KIOSK_TLS_KEY_FILE"),
+        ):
+            assert path is not None  # noqa: S101 - checked above
+            if path.resolve().is_relative_to(project):
+                raise ValueError(
+                    f"{env} must be outside the project folder (so it can never be committed "
+                    "or served), e.g. C:/ProgramData/TestCentre/tls/"
+                )
+        return self
+
+    @property
+    def network_facing(self) -> bool:
+        """True when iPads can reach the student kiosk (directly or through Caddy)."""
+        return self.lan_enabled or self.https_enabled
+
+    @property
+    def kiosk_bind_host(self) -> str:
+        """Interface the STUDENT app listens on: the LAN address only in plain-HTTP LAN
+        mode. In HTTPS mode it stays on loopback; only Caddy faces the network."""
+        if self.lan_enabled and self.lan_host is not None and not self.https_enabled:
+            return self.lan_host
+        return self.host
+
+    @property
+    def kiosk_allowed_hosts(self) -> list[str]:
+        """Host headers the STUDENT app answers (DNS-rebinding defence). Caddy forwards the
+        browser's Host unchanged, so HTTPS mode adds exactly the approved hostname."""
+        hosts = list(ALLOWED_HOST_HEADERS)
+        if self.https_enabled and self.https_hostname is not None:
+            hosts.append(self.https_hostname)
+        elif self.lan_enabled and self.lan_host is not None:
+            hosts.append(self.lan_host)
+        return hosts
+
+    @property
+    def kiosk_api_docs_enabled(self) -> bool:
+        """Development API docs on the student app: never while it is reachable on the LAN."""
+        return self.is_development and not self.network_facing
 
     @property
     def is_development(self) -> bool:

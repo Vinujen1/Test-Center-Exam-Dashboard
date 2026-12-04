@@ -20,7 +20,11 @@ Robustness rules:
   * an unchanged file is never processed twice (ledger: name + size + timestamp), and a
     file whose bytes already exist as a draft is recorded as a duplicate, not re-imported;
   * every error is caught and recorded: a bad file can never stop the watcher or touch
-    the active schedule.
+    the active schedule. An UNEXPECTED error ("error" in the ledger, e.g. a disk or lock
+    problem) is retried after ERROR_RETRY_SECONDS; refusals and conflicts are not (the
+    file itself must change). Re-processing is safe: identical bytes are a duplicate
+    draft, and a dated file's records already in the day's schedule are skipped;
+  * an unreadable dated sub-folder is skipped (and logged) without stopping the others.
 
 Runs as its own background process (python -m app.publishing watch), independent of
 any editor or terminal, so it can later become a Windows service unchanged.
@@ -56,7 +60,10 @@ FOLDER_IMPORT_ACTOR = Actor(
     kind="folder-import", name="incoming-folder", roles=frozenset({"ExamSchedule.Staff"})
 )
 MAX_LEDGER_ENTRIES = 500
-LOCK_STALE_SECONDS = 600.0
+# The scan lock is refreshed before every file, so a live scan never looks stale; a lock
+# left by a process that crashed or was stopped mid-scan is taken over after this long.
+LOCK_STALE_SECONDS = 120.0
+ERROR_RETRY_SECONDS = 300.0
 
 
 def _code(exc: Exception) -> str:
@@ -89,6 +96,14 @@ class _ImportLock:
         self._held = True
         return True
 
+    def refresh(self) -> None:
+        """Mark the lock as still in use (a long scan must not look abandoned)."""
+        if self._held:
+            try:
+                os.utime(self._path)
+            except OSError:
+                pass
+
     def release(self) -> None:
         if self._held:
             self._path.unlink(missing_ok=True)
@@ -117,6 +132,10 @@ class FolderImporter:
         self._clock = clock or (lambda: datetime.now(UTC))
         # name -> (size, mtime_ns, first seen with that size/time): the copy-finished check
         self._pending: dict[str, tuple[int, int, float]] = {}
+        self._lock: _ImportLock | None = None
+        # For the staff status file (diagnostics): when the folder was last looked at.
+        self.last_scan_at: datetime | None = None
+        self.last_scan_error: str | None = None
 
     # ------------------------------------------------------------------ ledger
     def _load_ledger(self) -> ImportLedger:
@@ -167,9 +186,11 @@ class FolderImporter:
         lock = _ImportLock(self._paths.import_lock)
         if not lock.acquire():
             return []  # another importer is working; try again next time
+        self._lock = lock
         try:
             return self._scan()
         finally:
+            self._lock = None
             lock.release()
 
     def _candidates(self) -> list[tuple[str, os.DirEntry[str], date | None]]:
@@ -188,9 +209,13 @@ class FolderImporter:
                 exam_date = date.fromisoformat(item.name)
             except ValueError:
                 continue  # e.g. 2026-13-40: not a date
-            with os.scandir(item.path) as inner:
-                for child in sorted(inner, key=lambda e: e.name):
-                    found.append((f"{item.name}/{child.name}", child, exam_date))
+            try:
+                with os.scandir(item.path) as inner:
+                    children = sorted(inner, key=lambda e: e.name)
+            except OSError as exc:  # deleted or no permission: never stop the other folders
+                logger.warning("Cannot read incoming folder %s (%s)", item.name, type(exc).__name__)
+                continue
+            found += [(f"{item.name}/{child.name}", child, exam_date) for child in children]
         return found
 
     def _scan(self) -> list[ImportEntry]:
@@ -214,7 +239,8 @@ class FolderImporter:
             size, mtime = stat.st_size, stat.st_mtime_ns
             previous = ledger.get(key)
             if previous and (previous.size, previous.mtime_ns) == (size, mtime):
-                continue  # this exact file was already handled
+                if not self._retry_due(previous):
+                    continue  # this exact file was already handled
             if size > limits.MAX_FILE_BYTES:
                 refused = self._refuse_once(ledger, key, size, mtime, "file_too_large", exam_date)
                 recorded += [refused] if refused else []
@@ -225,6 +251,8 @@ class FolderImporter:
                 continue
             if now - pending[2] < self._settle:
                 continue
+            if self._lock is not None:
+                self._lock.refresh()
             entry = self._process(key, size, mtime, exam_date)
             if entry is None:
                 continue  # still locked by the copy; keep waiting
@@ -240,6 +268,12 @@ class FolderImporter:
             except Exception as exc:  # noqa: BLE001 - never stop the watcher
                 logger.error("Exam-day roll-over failed: %s", type(exc).__name__)
         return recorded
+
+    def _retry_due(self, previous: ImportEntry) -> bool:
+        """An unexpected error may have been temporary: try the same file again later."""
+        if previous.status != "error":
+            return False
+        return (self._clock() - previous.at).total_seconds() >= ERROR_RETRY_SECONDS
 
     def _refuse_once(
         self,
@@ -273,9 +307,11 @@ class FolderImporter:
         except PermissionError:
             return None  # Windows: the copy is still in progress
         except SourceRejectedError as exc:
-            return self._entry(name, size, mtime, "refused", detail=_code(exc))
+            return self._entry(name, size, mtime, "refused", detail=_code(exc), exam_date=exam_date)
         except ScheduleRejectedError as exc:
-            return self._entry(name, size, mtime, "refused", detail=exc.reason.value)
+            return self._entry(
+                name, size, mtime, "refused", detail=exc.reason.value, exam_date=exam_date
+            )
         except OSError:
             return None
         if len(data) != size:
@@ -344,6 +380,9 @@ class FolderImporter:
         while not stop.is_set():
             try:
                 self.scan_once()
+                self.last_scan_error = None
             except Exception as exc:  # noqa: BLE001 - keep watching whatever happens
                 logger.error("Incoming folder scan failed: %s", type(exc).__name__)
+                self.last_scan_error = type(exc).__name__
+            self.last_scan_at = self._clock()
             stop.wait(interval)

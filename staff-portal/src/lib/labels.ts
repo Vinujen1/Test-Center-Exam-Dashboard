@@ -66,6 +66,7 @@ export const IMPORT_STATUS: Record<string, { label: string; tone: "ok" | "warn" 
     no_new_records: { label: "Nothing new", tone: "info" },
     conflict: { label: "Rejected: conflict", tone: "bad" },
     past_date: { label: "Rejected: date has passed", tone: "bad" },
+    rejected: { label: "Rejected: file cannot be used", tone: "bad" },
   };
 
 export const IMPORT_DETAIL: Record<string, string> = {

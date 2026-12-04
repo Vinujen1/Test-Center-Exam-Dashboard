@@ -15,6 +15,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -24,9 +25,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
 from app.api import health, lookup
-from app.config import ALLOWED_HOST_HEADERS, Settings, get_settings
+from app.config import Settings, get_settings
 from app.publishing.service import PublishingService
 from app.publishing.watcher import PublicationWatcher, SyncResult
+from app.runtime import StatusFile
 from app.schedule.models import ScheduleRejectedError
 from app.schedule.store import ScheduleStore
 from app.security.headers import SecurityHeadersMiddleware
@@ -60,7 +62,7 @@ def _load_override(settings: Settings, store: ScheduleStore) -> None:
 
 def _create_api(settings: Settings, store: ScheduleStore, limiter: LookupRateLimiter) -> FastAPI:
     """The JSON API. Unknown /api paths return JSON 404s, never the HTML page."""
-    dev = settings.is_development
+    dev = settings.kiosk_api_docs_enabled  # off in LAN mode even when developing
     api = FastAPI(
         title="Exam Kiosk API",
         version=__version__,
@@ -106,18 +108,38 @@ def create_app(
         if watcher.sync_once() is SyncResult.NONE and schedule_store is None:
             logger.warning("No schedule has been published yet; lookups will return 503")
 
+    frontend_ok = (settings.frontend_dist / "index.html").is_file()
+    status = StatusFile(settings, "kiosk")
+
+    def status_fields() -> dict[str, Any]:
+        """Local status file only (no endpoint): ids, flags and times, no student data."""
+        return {
+            "port": settings.port,
+            "bind_host": settings.kiosk_bind_host,
+            "lan_enabled": settings.lan_enabled,
+            "https_enabled": settings.https_enabled,
+            "frontend_dist": str(settings.frontend_dist),
+            "frontend_build_found": frontend_ok,
+            "schedule_override": settings.schedule_path is not None,
+            "schedule_loaded": store.active is not None,
+            "serving_version": watcher.loaded_version if watcher else None,
+            "last_check_result": watcher.last_result if watcher else None,
+            "last_checked_at": watcher.last_checked_at if watcher else None,
+        }
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        task = None
+        tasks = [asyncio.create_task(status.run_forever(status_fields))]
         if watcher is not None and settings.publish_poll_seconds > 0:
-            task = asyncio.create_task(watcher.run_forever())
+            tasks.append(asyncio.create_task(watcher.run_forever()))
         try:
             yield
         finally:
-            if task is not None:
+            for task in tasks:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            status.write("stopped", status_fields())
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.settings = settings
@@ -139,7 +161,10 @@ def create_app(
 
     # add_middleware wraps the app, so the LAST one added runs FIRST (outermost).
     # Security headers are outermost so even Host-rejection responses carry them.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(ALLOWED_HOST_HEADERS))
-    app.add_middleware(SecurityHeadersMiddleware, relax_csp_for_docs=settings.is_development)
+    # Localhost, plus the configured LAN address only when LAN mode is explicitly on.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.kiosk_allowed_hosts)
+    app.add_middleware(
+        SecurityHeadersMiddleware, relax_csp_for_docs=settings.kiosk_api_docs_enabled
+    )
 
     return app

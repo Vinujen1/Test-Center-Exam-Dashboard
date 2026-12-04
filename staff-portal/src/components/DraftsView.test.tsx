@@ -115,7 +115,8 @@ describe("incoming folder results", () => {
     expect(scoped.getByText("broken.xlsx")).toBeInTheDocument();
     expect(scoped.getByText("Refused")).toBeInTheDocument();
     expect(scoped.getByText("Not an .xlsx workbook")).toBeInTheDocument();
-    expect(scoped.getByText(/never published automatically/)).toBeInTheDocument();
+    expect(scoped.getByText(/an administrator\s+must publish them/)).toBeInTheDocument();
+    expect(scoped.getByText(/dated folder[\s\S]*published automatically/)).toBeInTheDocument();
   });
 
   it("marks a file that was checked and rejected as unusable, not as a success", async () => {

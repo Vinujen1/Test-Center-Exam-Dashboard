@@ -55,7 +55,7 @@ export function DraftsView() {
     <div className="space-y-6">
       <PageHeader
         title="Validation results"
-        description="Every file from a portal upload or the incoming folder, and what the automatic check found. Nothing here is live until an administrator publishes it."
+        description="Every file from a portal upload or the incoming folder, and what the automatic check found. Drafts are not live until an administrator publishes them; files from a dated incoming folder are published automatically when that option is on."
       />
       <div className="flex justify-end">
         <button
@@ -124,9 +124,10 @@ export function DraftsView() {
           Incoming folder activity{imports.data ? ` (${imports.data.length})` : ""}
         </summary>
         <p className="mt-1 text-sm text-otu-navy/75">
-          Workbooks copied into the protected incoming folder are checked automatically within a
-          few seconds of the copy finishing, and appear above as drafts. They are never published
-          automatically: an administrator must publish them. Use Refresh to see new arrivals.
+          Workbooks copied directly into the protected incoming folder are checked automatically
+          within a few seconds of the copy finishing and appear above as drafts: an administrator
+          must publish them. Workbooks copied into a dated folder (incoming\YYYY-MM-DD) are
+          published automatically when that option is turned on. Use Refresh to see new arrivals.
         </p>
         {imports.error ? <Notice tone="bad">{imports.error}</Notice> : null}
         {imports.data && imports.data.length === 0 ? (

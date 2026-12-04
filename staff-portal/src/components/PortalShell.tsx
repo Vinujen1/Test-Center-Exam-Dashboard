@@ -73,7 +73,7 @@ export function PortalShell({ children }: { children: ReactNode }) {
           <span>
             {session.display_name}
             <span className="ml-2 rounded-full bg-white/15 px-2 py-0.5">
-              {session.roles.includes("ExamSchedule.Admin") ? "Admin" : "Staff"}
+              {session.roles.includes("ExamSchedule.Admin") ? "Admin" : "Operator"}
             </span>
           </span>
           <button type="button" onClick={() => void signOut()} className={`${SECONDARY} min-h-9 px-3 text-sm`}>

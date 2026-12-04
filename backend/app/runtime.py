@@ -41,7 +41,7 @@ STATUS_INTERVAL = 15.0  # seconds between status-file updates
 EXIT_INVALID_CONFIG = 2
 EXIT_PORT_IN_USE = 3
 EXIT_ADDRESS_UNAVAILABLE = 4
-# 5 = TLS certificate not usable (app.tls), 6 = caddy.exe not found (app.proxy).
+# 5 = HTTPS mode with a certificate that is not usable (app.tls).
 
 _IN_USE = {errno.EADDRINUSE, 10048}  # 10048 = WSAEADDRINUSE (Windows)
 _NOT_AVAILABLE = {errno.EADDRNOTAVAIL, 10049}  # 10049 = WSAEADDRNOTAVAIL (Windows)

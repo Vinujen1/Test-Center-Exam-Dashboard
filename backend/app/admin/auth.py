@@ -7,8 +7,9 @@ Providers (swap without touching any endpoint):
   NoAuthProvider       default. Every staff request is refused: FAIL CLOSED.
   DevSessionProvider   Phase 7A, KIOSK_ENV=development only. Two FIXED test identities;
                        the server, not the browser, decides their roles.
-  EntraProvider        Phase 7B (planned, docs/authentication.md). Server-side Microsoft
-                       sign-in; the ID token is checked once, then discarded.
+  EntraProvider        KIOSK_ADMIN_AUTH=entra (app.admin.entra, docs/authentication.md).
+                       Server-side Microsoft sign-in; the ID token is validated once, its
+                       identity and app roles copied into the session, then discarded.
 
 Every provider that signs people in keeps them signed in with the SAME SessionStore
 (app.admin.sessions): a new random id per sign-in in an HttpOnly, SameSite=Strict cookie,
@@ -47,12 +48,13 @@ class Principal:
     identity: str
     display_name: str
     roles: frozenset[str]
-    kind: str  # "dev-session" now; "entra" in Phase 7B
+    kind: str  # "dev-session" | "entra"
     csrf_token: str | None  # None for bearer-token clients (no cookie => no CSRF risk)
     expiry: SessionExpiry | None = None  # remaining lifetime, for cookie sessions
+    actor_name: str | None = None  # name in the audit log (default: identity)
 
     def actor(self) -> Actor:
-        return Actor(kind=self.kind, name=self.identity, roles=self.roles)
+        return Actor(kind=self.kind, name=self.actor_name or self.identity, roles=self.roles)
 
     def permissions(self) -> list[str]:
         actor = self.actor()

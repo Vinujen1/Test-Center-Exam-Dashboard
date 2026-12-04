@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import time as clock_time
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from app.admin import main as admin_main
 from app.admin.auth import SESSION_COOKIE, DevSessionProvider
 from app.admin.main import create_admin_app
 from app.admin.sessions import SessionStore
@@ -193,7 +195,12 @@ def _with_cookie(client: TestClient, token: str) -> TestClient:
     return client
 
 
-def test_valid_dev_login_reports_session_expiry(client: TestClient) -> None:
+def test_valid_dev_login_reports_session_expiry(
+    timed: tuple[TestClient, _Clock, SessionStore],
+) -> None:
+    """Controlled clock: exact remaining seconds, whatever the real time does between
+    sign-in and reading the expiry (Windows' monotonic clock ticks every ~15.6 ms)."""
+    client, _, _ = timed
     response = client.post(f"{API}/auth/dev-login", json={"identity": "dev-staff"})
     assert response.status_code == 200
     body = response.json()
@@ -204,10 +211,14 @@ def test_valid_dev_login_reports_session_expiry(client: TestClient) -> None:
     assert "max-age=28800" in response.headers["set-cookie"].lower()
     session = client.get(f"{API}/auth/session").json()
     assert session["idle_timeout_seconds"] == 30 * MINUTE
-    assert 0 < session["expires_in_seconds"] <= 8 * HOUR
+    assert session["expires_in_seconds"] == 8 * HOUR  # clock has not moved
 
 
-def test_session_settings_reach_the_portal(data_dir: Path) -> None:
+def test_session_settings_reach_the_portal(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The settings still go through the app's own provider choice; only the session
+    # store's clock is frozen, so the remaining seconds are exact.
+    frozen = partial(SessionStore, clock=_Clock())
+    monkeypatch.setattr(admin_main, "SessionStore", frozen)
     settings = _settings(data_dir, staff_idle_minutes=5, staff_max_session_hours=2)
     with _client(create_admin_app(settings)) as c:
         body = c.post(f"{API}/auth/dev-login", json={"identity": "dev-staff"}).json()

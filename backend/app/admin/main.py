@@ -27,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app import __version__
 from app.admin import routes
 from app.admin.auth import AuthProvider, DevSessionProvider, NoAuthProvider
+from app.admin.entra import build_entra_provider
 from app.admin.sessions import SessionStore
 from app.api import health
 from app.config import ALLOWED_HOST_HEADERS, Settings, get_settings
@@ -106,15 +107,40 @@ def _warn_auto_publishing(settings: Settings) -> None:
         )
 
 
+class RedactQueryStrings(logging.Filter):
+    """Access-log lines keep the path but never the query string: the sign-in callback's
+    URL carries Microsoft's one-time authorization code (docs/authentication.md R8)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path = args[2]
+            if "?" in path:
+                record.args = (*args[:2], path.split("?", 1)[0] + "?[redacted]", *args[3:])
+        return True
+
+
+def install_access_log_redaction() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactQueryStrings) for f in access.filters):
+        access.addFilter(RedactQueryStrings())
+
+
 def _choose_provider(settings: Settings) -> AuthProvider:
+    sessions = SessionStore(
+        idle_seconds=settings.staff_idle_seconds,
+        absolute_seconds=settings.staff_max_session_seconds,
+    )
+    if settings.admin_auth == "entra":
+        # Fails closed: raises (the portal does not start) if anything is unusable.
+        provider = build_entra_provider(settings, sessions)
+        logger.info("Staff portal: Microsoft Entra ID sign-in (tenant-restricted)")
+        return provider
     if settings.admin_auth == "development" and settings.is_development:
-        logger.warning("Staff portal: DEVELOPMENT sign-in enabled (test identities only)")
-        return DevSessionProvider(
-            SessionStore(
-                idle_seconds=settings.staff_idle_seconds,
-                absolute_seconds=settings.staff_max_session_seconds,
-            )
+        logger.warning(
+            "Staff portal: DEVELOPMENT sign-in enabled (test identities, synthetic data only)"
         )
+        return DevSessionProvider(sessions)
     logger.warning("Staff portal: no sign-in provider configured; all staff requests refused")
     return NoAuthProvider()
 
@@ -162,6 +188,7 @@ def create_admin_app(
         settings.data_dir, significant_drop_ratio=settings.significant_drop_ratio
     )
     provider = auth_provider or _choose_provider(settings)
+    install_access_log_redaction()
 
     # Incoming-folder watcher: the existing FolderImporter (drafts only, never publishes),
     # on a background thread for as long as the staff app runs. Its file lock keeps it

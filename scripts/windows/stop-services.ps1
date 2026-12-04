@@ -9,9 +9,7 @@
     * Stops the \TestCentre\ tasks if installed, then ends only processes that are THIS
       project's servers (command line "python ... -m app" / "-m app.admin") listening on
       the configured ports. Other programs are never stopped.
-    * The HTTPS proxy (secure LAN mode) is ALWAYS looked for, even if HTTPS mode has since
-      been turned off: its launcher ("python ... -m app.proxy") and every caddy.exe started
-      with THIS project's deploy\caddy\Caddyfile are ended. Other Caddy instances are not.
+    * Secure LAN mode needs nothing extra: the kiosk itself serves HTTPS.
     * Publishing is atomic: stopping mid-publish leaves the previous schedule active.
       If diagnose.ps1 then reports leftovers, an administrator runs
       "python -m app.publishing recover".
@@ -29,8 +27,7 @@ if ($PSCmdlet.ShouldProcess($flag, 'Create stop flag')) {
     Set-Content -LiteralPath $flag -Encoding ASCII -Value "Stopped by $env:USERNAME at $(Get-Date -Format s). Run Start-TestCentre.cmd to start again."
 }
 
-$allServices = @($script:Services + $script:ProxyService)
-foreach ($svc in $allServices) {
+foreach ($svc in $script:Services) {
     $task = Get-ScheduledTask -TaskPath $script:TaskPath -TaskName $svc.Task -ErrorAction SilentlyContinue
     if ($task -and $task.State -eq 'Running' -and $PSCmdlet.ShouldProcess($svc.Task, 'Stop scheduled task')) {
         Stop-ScheduledTask -TaskPath $script:TaskPath -TaskName $svc.Task
@@ -55,16 +52,6 @@ foreach ($svc in $script:Services) {
     }
 }
 
-# HTTPS proxy: launcher first (so it cannot report a crash), then Caddy itself. Found by
-# command line, not port, so an orphan or a Caddy from an earlier configuration is ended too.
-$proxyFound = $false
-foreach ($proc in @(Get-ProxyLaunchers) + @(Get-ProjectCaddy)) {
-    $proxyFound = $true
-    if ($PSCmdlet.ShouldProcess("$($script:ProxyService.Name) (process $($proc.ProcessId))", 'Stop process')) {
-        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-    }
-}
-
 Start-Sleep -Seconds 2
 foreach ($svc in $script:Services) {
     if (@(Get-PortOwner $ports[$svc.Key] | Where-Object { Test-IsOurServer $_ $svc }).Count -gt 0) {
@@ -72,10 +59,5 @@ foreach ($svc in $script:Services) {
     } else {
         Write-Line OK "$($svc.Name) is stopped."
     }
-}
-if (@(Get-ProxyLaunchers).Count + @(Get-ProjectCaddy).Count -gt 0) {
-    Write-Line FAIL "$($script:ProxyService.Name) is still running. Try again, or restart the laptop."
-} elseif ($proxyFound -or $config.HttpsEnabled) {
-    Write-Line OK "$($script:ProxyService.Name) is stopped."
 }
 Write-Host "They stay stopped until Start-TestCentre.cmd is run."

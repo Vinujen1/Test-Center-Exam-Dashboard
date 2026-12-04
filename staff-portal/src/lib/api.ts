@@ -214,11 +214,35 @@ async function request<T>(path: string, options: Options = {}): Promise<T> {
   return data as T;
 }
 
+/** Which sign-in the server offers ("none" = sign-in not configured). */
+export type AuthOptions = { mode: "none" | "development" | "entra" };
+/** Entra logout also returns Microsoft's sign-out page (development: no body). */
+export type LogoutResult = { sign_out_url: string | null } | undefined;
+
+/** Microsoft sign-in is a FULL-PAGE navigation (never fetch): the server redirects to
+ * Microsoft and back; no Microsoft token ever reaches this code. */
+export const MICROSOFT_SIGN_IN_URL = "/api/v1/auth/login";
+
+/** Only ever navigate to Microsoft's own sign-out page. */
+export function isMicrosoftSignOutUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "login.microsoftonline.com" &&
+      parsed.pathname.endsWith("/oauth2/v2.0/logout")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const api = {
   session: () => request<Session>("/auth/session"),
+  authOptions: () => request<AuthOptions>("/auth/options"),
   devLogin: (identity: string) =>
     request<Session>("/auth/dev-login", { method: "POST", json: { identity } }),
-  logout: () => request<void>("/auth/logout", { method: "POST" }),
+  logout: () => request<LogoutResult>("/auth/logout", { method: "POST" }),
   dashboard: () => request<Dashboard>("/dashboard"),
   drafts: () => request<DraftListItem[]>("/drafts"),
   draft: (id: string) => request<Draft>(`/drafts/${encodeURIComponent(id)}`),

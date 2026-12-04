@@ -2,10 +2,10 @@
 
     python -m app.tls check      # read-only; exit 0 = usable, 5 = not usable
 
-Run before Caddy starts (python -m app.proxy does it itself) so that HTTPS can never be
-switched on with a missing, mismatched, expired or wrong-hostname certificate. Caddy
-would refuse unreadable files on its own, but it WOULD serve an expired certificate or one
-for another name, and every iPad would then show a certificate error.
+The kiosk (python -m app) runs the same check before it starts in secure LAN mode, so
+HTTPS can never be switched on with a missing, mismatched, expired or wrong-hostname
+certificate. Python's TLS would refuse unreadable files on its own, but it WOULD serve an
+expired certificate or one for another name, and every iPad would then show an error.
 
 This module never creates certificates or keys, never prints key material, and never
 weakens validation: it only reads the files IT supplied and reports what it finds
@@ -107,8 +107,9 @@ def check_tls_files(settings: Settings, *, now: datetime | None = None) -> TlsRe
         key = serialization.load_pem_private_key(key_pem, password=None)
     except TypeError:
         report.problems.append(
-            "Private key is password-protected; Caddy cannot use it. Ask IT for the key in "
-            "unencrypted PEM form, stored where only the service account can read it."
+            "Private key is password-protected; the unattended server cannot use it. Ask "
+            "IT for the key in unencrypted PEM form, stored where only the service account "
+            "can read it."
         )
         key = None
     except ValueError:

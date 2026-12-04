@@ -3,8 +3,9 @@
 Host and port come from validated settings, so the server cannot be started
 on a non-loopback interface by mistake. The only exception is optional LAN mode
 (KIOSK_LAN_ENABLED=true + KIOSK_LAN_HOST), which binds to that one private address.
-Secure LAN mode (KIOSK_HTTPS_ENABLED=true) keeps this server on loopback: Caddy
-(python -m app.proxy) is then the only network-facing service.
+Secure LAN mode (KIOSK_HTTPS_ENABLED=true) serves HTTPS ONLY, with uvicorn's own TLS, on
+KIOSK_HTTPS_BIND_HOST:KIOSK_PORT. The certificate is checked first (app.tls); if it is
+not usable the server does not start (exit code 5). Auto-reload is never used then.
 
 Before starting, the port is checked so a second copy, or a LAN address that is not
 (yet) assigned, gives one clear log line and exit code instead of a traceback.
@@ -18,11 +19,12 @@ import argparse
 import logging
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 import uvicorn
 from pydantic import ValidationError
 
-from app.config import BACKEND_DIR, get_settings
+from app.config import BACKEND_DIR, Settings, get_settings
 from app.runtime import (
     check_bindable,
     clear_config_error,
@@ -30,8 +32,37 @@ from app.runtime import (
     report_config_error,
     stopped_by_staff,
 )
+from app.tls import EXIT_TLS_INVALID, check_tls_files
 
 logger = logging.getLogger(__name__)
+
+TLS12_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20"
+
+
+def uvicorn_options(settings: Settings, *, no_reload: bool) -> dict[str, Any]:
+    """Everything uvicorn.run gets. One listener: HTTPS only in secure mode (uvicorn has no
+    second, plain-HTTP port), plain HTTP otherwise."""
+    secure = settings.https_enabled
+    reload = settings.is_development and not no_reload and not secure
+    options: dict[str, Any] = {
+        "factory": True,
+        "host": settings.kiosk_bind_host,
+        "port": settings.port,
+        "reload": reload,
+        "reload_dirs": [str(BACKEND_DIR / "app")] if reload else None,
+        "log_config": None,  # use our handlers (file + console), not uvicorn's own
+        "server_header": False,  # don't advertise server software/version
+        # Never trust X-Forwarded-*: there is no proxy, and nothing uses the client address.
+        "proxy_headers": False,
+    }
+    if secure:
+        # Python's TLS server context: TLS 1.2 minimum; the whole chain in the file is sent.
+        options["ssl_certfile"] = str(settings.tls_cert_file)
+        options["ssl_keyfile"] = str(settings.tls_key_file)
+        # uvicorn's default ("TLSv1") would REPLACE Python's secure cipher defaults. TLS 1.2:
+        # forward secrecy + AEAD only. (TLS 1.3 suites are not affected by this setting.)
+        options["ssl_ciphers"] = TLS12_CIPHERS
+    return options
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -54,11 +85,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     clear_config_error(settings, "kiosk")
     host = settings.kiosk_bind_host
     if settings.https_enabled:
+        report = check_tls_files(settings)
+        for warning in report.warnings:
+            logger.warning("TLS: %s", warning)
+        if not report.ok:
+            for problem in report.problems:
+                logger.error("TLS: %s", problem)
+            logger.error("HTTPS NOT started: fix the certificate (python -m app.tls check)")
+            return EXIT_TLS_INVALID
         logger.info(
-            "SECURE LAN MODE: kiosk on %s only; iPads use https://%s/ through Caddy "
-            "(python -m app.proxy)",
+            "SECURE LAN MODE: HTTPS only on %s:%s; iPads use https://%s:%s/ (certificate "
+            "valid until %s)",
             host,
+            settings.port,
             settings.https_hostname,
+            settings.port,
+            report.summary.get("not_after"),
         )
     elif settings.lan_enabled:
         logger.warning(
@@ -67,24 +109,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             host,
             settings.port,
         )
-    wait = settings.lan_wait_seconds if settings.lan_enabled else 0
-    problem = check_bindable(host, settings.port, wait_seconds=wait)
-    if problem is not None:
-        return problem
-    reload = settings.is_development and not args.no_reload
+    wait = settings.lan_wait_seconds if settings.network_facing else 0
+    bind_error = check_bindable(host, settings.port, wait_seconds=wait)
+    if bind_error is not None:
+        return bind_error
     logger.info("Starting kiosk on %s:%s (log file: %s)", host, settings.port, log_file)
-    uvicorn.run(
-        "app.main:create_app",
-        factory=True,
-        host=host,
-        port=settings.port,
-        reload=reload,
-        reload_dirs=[str(BACKEND_DIR / "app")] if reload else None,
-        log_config=None,  # use the handlers above (file + console), not uvicorn's own
-        server_header=False,  # don't advertise server software/version
-        # Never trust X-Forwarded-*, even behind Caddy: nothing depends on the client address.
-        proxy_headers=False,
-    )
+    uvicorn.run("app.main:create_app", **uvicorn_options(settings, no_reload=args.no_reload))
     return 0
 
 

@@ -1,4 +1,4 @@
-"""Server-side staff sessions, shared by every sign-in provider (development now, Entra later).
+"""Server-side staff sessions, shared by every sign-in provider (development and Entra).
 
     sign-in  -> SessionStore.create()  -> NEW random id (256 bits) in an HttpOnly cookie;
                                           only sha256(id) is kept, in memory
@@ -49,6 +49,10 @@ class StaffSession:
     created_at: float
     idle_expires_at: float
     absolute_expires_at: float
+    # Set by providers that verify identity elsewhere (Entra: from the validated ID token,
+    # read ONCE at sign-in). Empty for the development provider, which looks them up.
+    display_name: str = ""
+    roles: frozenset[str] = frozenset()
 
     def expired(self, now: float) -> bool:
         return now >= self.idle_expires_at or now >= self.absolute_expires_at
@@ -76,7 +80,9 @@ class SessionStore:
     def _key(token: str) -> str:
         return hashlib.sha256(token.encode()).hexdigest()  # never store the raw id
 
-    def create(self, identity: str) -> tuple[str, StaffSession]:
+    def create(
+        self, identity: str, *, display_name: str = "", roles: frozenset[str] = frozenset()
+    ) -> tuple[str, StaffSession]:
         """A brand-new session. The caller sends `token` to the browser and forgets it."""
         token = secrets.token_urlsafe(32)
         now = self._clock()
@@ -87,6 +93,8 @@ class SessionStore:
             created_at=now,
             idle_expires_at=min(now + self.idle_seconds, absolute),
             absolute_expires_at=absolute,
+            display_name=display_name,
+            roles=roles,
         )
         with self._lock:
             self._purge_locked(now)  # opportunistic cleanup keeps memory bounded

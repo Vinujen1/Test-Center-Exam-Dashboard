@@ -12,8 +12,9 @@ from functools import lru_cache
 from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -30,6 +31,15 @@ ALLOWED_HOST_HEADERS: tuple[str, ...] = ("127.0.0.1", "localhost")
 
 # The STAFF portal always binds here, whatever the kiosk's host/LAN settings say.
 STAFF_BIND_HOST = "127.0.0.1"
+
+# Microsoft Entra ID (Phase 9): where Entra returns the browser on the staff portal.
+ENTRA_CALLBACK_PATH = "/api/v1/auth/callback"
+_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_ROLE_VALUE = re.compile(r"[A-Za-z0-9._:-]{1,120}")
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path.resolve().is_relative_to(root.resolve())
 
 
 class Settings(BaseSettings):
@@ -52,20 +62,17 @@ class Settings(BaseSettings):
     lan_enabled: bool = False
     lan_host: str | None = None
 
-    # OPTIONAL SECURE LAN MODE (Phase 8, docs/lan-mode.md (secure LAN mode)). OFF by default.
-    # Caddy (python -m app.proxy) becomes the ONLY network-facing web service: it listens on
-    # https_bind_host:https_port with the IT-issued certificate for https_hostname and
-    # forwards to the kiosk, which stays on 127.0.0.1. Mutually exclusive with plain-HTTP
-    # LAN mode. Fails closed: every value below is required when it is on.
+    # OPTIONAL SECURE LAN MODE (Phase 8, docs/lan-mode.md#secure-lan-mode-https). OFF by
+    # default. The student app itself serves HTTPS (uvicorn native TLS) on exactly
+    # https_bind_host:port with the IT-issued certificate for https_hostname. ONE listener,
+    # HTTPS only: no plain-HTTP port, no reverse proxy. Mutually exclusive with plain-HTTP
+    # LAN mode. Fails closed: every value below is required when it is on, and the files are
+    # checked (app.tls) before the server starts.
     https_enabled: bool = False
     https_hostname: str | None = None  # IT-approved DNS name, e.g. kiosk.testcentre.example.ca
     https_bind_host: str | None = None  # the laptop's private LAN IPv4 (never 0.0.0.0)
-    https_port: int = Field(default=443, ge=1, le=65535)
     tls_cert_file: Path | None = None  # PEM: server certificate (+ intermediates), from IT
     tls_key_file: Path | None = None  # PEM: its UNENCRYPTED private key, from IT. Never in git.
-    caddy_exe: Path | None = None  # default: caddy.exe found on PATH
-    # Seconds the proxy waits at start-up for https_bind_host to be assigned (Wi-Fi).
-    https_wait_seconds: int = Field(default=180, ge=0, le=3600)
 
     frontend_dist: Path = PROJECT_ROOT / "frontend" / "out"
 
@@ -75,8 +82,27 @@ class Settings(BaseSettings):
     staff_portal_dist: Path = PROJECT_ROOT / "staff-portal" / "out"
     # How staff sign in. "none" (default) = every staff request is refused (fail closed).
     # "development" = fixed test identities, ONLY allowed with KIOSK_ENV=development.
-    # Phase 7B adds "entra".
-    admin_auth: Literal["none", "development"] = "none"
+    # "entra" = Microsoft Entra ID sign-in (Phase 9, docs/authentication.md): every
+    # KIOSK_ENTRA_* value below comes from Ontario Tech IT's app registration.
+    admin_auth: Literal["none", "development", "entra"] = "none"
+
+    # Microsoft Entra ID (only read when KIOSK_ADMIN_AUTH=entra). No defaults for tenant,
+    # client or credential: nothing is guessed, and the staff portal refuses to start
+    # until IT has supplied them.
+    entra_tenant_id: str | None = None  # directory (tenant) ID: a GUID, never "common"
+    entra_client_id: str | None = None  # application (client) ID: a GUID
+    # Must EXACTLY match a Web redirect URI on the registration (loopback only).
+    entra_redirect_uri: str | None = None  # e.g. http://localhost:8100/api/v1/auth/callback
+    # Credential: a certificate (preferred) OR a client secret, never both.
+    # PEM file with the PRIVATE KEY and its CERTIFICATE, outside the project folder.
+    entra_cert_file: Path | None = None
+    entra_client_secret: SecretStr | None = None  # fallback; kept out of logs and repr
+    entra_prompt: Literal["select_account", "login"] = "select_account"
+    # App-role VALUES as defined on the registration -> the portal's two roles.
+    entra_admin_role: str = "ExamSchedule.Admin"
+    entra_operator_role: str = "ExamSchedule.Staff"
+    # Optional: where Microsoft sends the browser after sign-out (must be registered).
+    entra_post_logout_redirect_uri: str | None = None
     # Staff sessions (Phase 7B step 1). Secure defaults; bounded so a typo cannot create a
     # day-long idle session. IT policy may shorten them (docs/authentication.md §4).
     staff_idle_minutes: int = Field(default=30, ge=1, le=120)
@@ -86,6 +112,92 @@ class Settings(BaseSettings):
     def _development_auth_only_in_development(self) -> Settings:
         if self.admin_auth == "development" and self.env != "development":
             raise ValueError("KIOSK_ADMIN_AUTH=development is refused unless KIOSK_ENV=development")
+        return self
+
+    @field_validator("entra_tenant_id", "entra_client_id")
+    @classmethod
+    def _entra_ids_are_guids(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Single tenant: a GUID only. "common", "organizations", "consumers" and domain
+        names are refused, so tokens from other directories can never be accepted."""
+        if value is None or value.strip() == "":
+            return None
+        value = value.strip().lower()
+        if not _GUID.fullmatch(value):
+            name = f"KIOSK_{(info.field_name or '').upper()}"
+            raise ValueError(f"{name} must be a GUID from the app registration")
+        return value
+
+    @field_validator("entra_redirect_uri", "entra_post_logout_redirect_uri")
+    @classmethod
+    def _entra_uris_are_loopback(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """The staff portal only ever listens on loopback, so Microsoft may only send the
+        browser back to loopback (plain HTTP is allowed by Entra for loopback only)."""
+        if value is None or value.strip() == "":
+            return None
+        parsed = urlsplit(value.strip())
+        name = f"KIOSK_{(info.field_name or '').upper()}"
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"localhost", "127.0.0.1"}
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(f"{name} must be http://localhost:<port>/... or http://127.0.0.1:...")
+        return value.strip()
+
+    @field_validator("entra_cert_file")
+    @classmethod
+    def _entra_cert_path_is_absolute(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("KIOSK_ENTRA_CERT_FILE must be an absolute path")
+        return value
+
+    @field_validator("entra_admin_role", "entra_operator_role")
+    @classmethod
+    def _entra_role_is_one_token(cls, value: str) -> str:
+        if not _ROLE_VALUE.fullmatch(value):
+            raise ValueError("Entra app-role values are 1-120 characters with no spaces")
+        return value
+
+    @model_validator(mode="after")
+    def _entra_is_complete(self) -> Settings:
+        """KIOSK_ADMIN_AUTH=entra fails closed: every value must be present and coherent
+        (whether the certificate file is USABLE is checked when the portal starts)."""
+        if self.admin_auth != "entra":
+            return self
+        missing = [
+            f"KIOSK_{name.upper()}"
+            for name in ("entra_tenant_id", "entra_client_id", "entra_redirect_uri")
+            if getattr(self, name) is None
+        ]
+        if missing:
+            raise ValueError(f"KIOSK_ADMIN_AUTH=entra needs {', '.join(missing)}")
+        has_secret = (
+            self.entra_client_secret is not None
+            and self.entra_client_secret.get_secret_value() != ""
+        )
+        if (self.entra_cert_file is None) == (not has_secret):
+            raise ValueError(
+                "KIOSK_ADMIN_AUTH=entra needs exactly ONE credential: KIOSK_ENTRA_CERT_FILE "
+                "(preferred) or KIOSK_ENTRA_CLIENT_SECRET"
+            )
+        if self.entra_cert_file is not None and _inside(self.entra_cert_file, PROJECT_ROOT):
+            raise ValueError("KIOSK_ENTRA_CERT_FILE must be OUTSIDE the project folder")
+        assert self.entra_redirect_uri is not None  # noqa: S101 - checked above
+        redirect = urlsplit(self.entra_redirect_uri)
+        if redirect.port != self.admin_port or redirect.path != ENTRA_CALLBACK_PATH:
+            raise ValueError(
+                f"KIOSK_ENTRA_REDIRECT_URI must be http://localhost:{self.admin_port}"
+                f"{ENTRA_CALLBACK_PATH} (or 127.0.0.1), matching the app registration"
+            )
+        if self.entra_post_logout_redirect_uri is not None:
+            after = urlsplit(self.entra_post_logout_redirect_uri)
+            if after.port != self.admin_port:
+                raise ValueError("KIOSK_ENTRA_POST_LOGOUT_REDIRECT_URI must be on the portal port")
+        if self.entra_admin_role == self.entra_operator_role:
+            raise ValueError("KIOSK_ENTRA_ADMIN_ROLE and KIOSK_ENTRA_OPERATOR_ROLE must differ")
         return self
 
     @model_validator(mode="after")
@@ -151,8 +263,8 @@ class Settings(BaseSettings):
     log_dir: Path = PROJECT_ROOT / "logs"
     log_max_bytes: int = Field(default=1_000_000, ge=10_000, le=50_000_000)
     log_backup_count: int = Field(default=5, ge=1, le=50)
-    # LAN mode only: how long startup waits for KIOSK_LAN_HOST to be assigned (Wi-Fi may
-    # connect after Windows starts the kiosk). 0 = fail at once.
+    # LAN and HTTPS modes: how long startup waits for KIOSK_LAN_HOST / KIOSK_HTTPS_BIND_HOST to
+    # be assigned (Wi-Fi may connect after Windows starts the kiosk). 0 = fail at once.
     lan_wait_seconds: int = Field(default=180, ge=0, le=3600)
 
     @field_validator("data_dir", "frontend_dist", "staff_portal_dist", "log_dir", "schedule_path")
@@ -249,7 +361,7 @@ class Settings(BaseSettings):
             )
         return name
 
-    @field_validator("tls_cert_file", "tls_key_file", "caddy_exe")
+    @field_validator("tls_cert_file", "tls_key_file")
     @classmethod
     def _tls_paths_must_be_absolute(cls, value: Path | None) -> Path | None:
         if value is None or str(value).strip() in {"", "."}:
@@ -267,8 +379,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _https_mode_is_complete_and_exclusive(self) -> Settings:
         """HTTPS cannot be half-configured, and never runs beside the plain-HTTP listener.
-        File CONTENTS (PEM, key match, expiry, hostname) are checked by app.tls before
-        Caddy starts; here only what the configuration itself can prove."""
+        File CONTENTS (PEM, key match, expiry, hostname) are checked by app.tls before the
+        server starts; here only what the configuration itself can prove."""
         if not self.https_enabled:
             return self
         if self.lan_enabled:
@@ -288,8 +400,6 @@ class Settings(BaseSettings):
         ]
         if missing:
             raise ValueError(f"KIOSK_HTTPS_ENABLED=true requires {', '.join(missing)}")
-        if self.https_port in {self.port, self.admin_port}:
-            raise ValueError("KIOSK_HTTPS_PORT must differ from KIOSK_PORT and KIOSK_ADMIN_PORT")
         project = PROJECT_ROOT.resolve()
         for path, env in (
             (self.tls_cert_file, "KIOSK_TLS_CERT_FILE"),
@@ -305,25 +415,28 @@ class Settings(BaseSettings):
 
     @property
     def network_facing(self) -> bool:
-        """True when iPads can reach the student kiosk (directly or through Caddy)."""
+        """True when iPads can reach the student kiosk (plain-HTTP LAN or HTTPS mode)."""
         return self.lan_enabled or self.https_enabled
 
     @property
     def kiosk_bind_host(self) -> str:
-        """Interface the STUDENT app listens on: the LAN address only in plain-HTTP LAN
-        mode. In HTTPS mode it stays on loopback; only Caddy faces the network."""
-        if self.lan_enabled and self.lan_host is not None and not self.https_enabled:
+        """Interface the STUDENT app listens on: exactly one configured private address in
+        LAN or HTTPS mode (never 0.0.0.0), otherwise loopback."""
+        if self.https_enabled and self.https_bind_host is not None:
+            return self.https_bind_host
+        if self.lan_enabled and self.lan_host is not None:
             return self.lan_host
         return self.host
 
     @property
     def kiosk_allowed_hosts(self) -> list[str]:
-        """Host headers the STUDENT app answers (DNS-rebinding defence). Caddy forwards the
-        browser's Host unchanged, so HTTPS mode adds exactly the approved hostname."""
-        hosts = list(ALLOWED_HOST_HEADERS)
+        """Host headers the STUDENT app answers (DNS-rebinding defence). HTTPS mode answers
+        ONLY the approved hostname: the name the certificate proves. Not the IP, not
+        localhost (the server is not on loopback then)."""
         if self.https_enabled and self.https_hostname is not None:
-            hosts.append(self.https_hostname)
-        elif self.lan_enabled and self.lan_host is not None:
+            return [self.https_hostname]
+        hosts = list(ALLOWED_HOST_HEADERS)
+        if self.lan_enabled and self.lan_host is not None:
             hosts.append(self.lan_host)
         return hosts
 

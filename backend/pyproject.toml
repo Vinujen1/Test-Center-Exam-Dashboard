@@ -27,8 +27,9 @@ dev = [
     "types-openpyxl",   # type stubs so mypy --strict can check openpyxl usage
     "cryptography>=43,<52",  # tests build throwaway certificates in temp folders
 ]
-# Phase 8: secure LAN mode (docs/https-deployment.md). Only the certificate pre-flight
-# (python -m app.tls / app.proxy) needs it; the kiosk and staff portal never import it.
+# Phase 8: secure LAN mode (docs/lan-mode.md). Only the certificate check needs it
+# (python -m app.tls, and the kiosk before it starts in HTTPS mode). HTTP mode and the
+# staff portal never import it.
 # Install with: pip install -e ".[https]"
 https = [
     "cryptography>=43,<52",

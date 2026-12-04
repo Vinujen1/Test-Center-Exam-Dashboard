@@ -3,8 +3,8 @@
     Registers two Windows Task Scheduler tasks that start the Test Centre services:
       \TestCentre\Kiosk        python -m app --no-reload   (student kiosk, port 8000)
       \TestCentre\StaffPortal  python -m app.admin          (staff portal, 127.0.0.1:8100)
-    and, only when KIOSK_HTTPS_ENABLED=true (secure LAN mode, docs/lan-mode.md):
-      \TestCentre\HttpsProxy   python -m app.proxy          (Caddy on KIOSK_HTTPS_BIND_HOST:443)
+    In secure LAN mode (KIOSK_HTTPS_ENABLED=true) the Kiosk task serves HTTPS itself; no
+    extra task or program is needed.
 
 .DESCRIPTION
     REVIEW BEFORE RUNNING. Nothing is changed unless you run this script yourself.
@@ -70,9 +70,7 @@ if ($config.ScheduleOverride) {
 }
 if ($config.HttpsEnabled) {
     if ($config.LanEnabled) { throw "KIOSK_HTTPS_ENABLED and KIOSK_LAN_ENABLED are both true. Set KIOSK_LAN_ENABLED=false." }
-    $caddy = if ($config.CaddyExe) { $config.CaddyExe } else { (Get-Command caddy.exe -ErrorAction SilentlyContinue).Source }
-    if (-not $caddy -or -not (Test-Path -LiteralPath $caddy)) { Write-Line WARN "caddy.exe not found: the HttpsProxy task will fail (exit code 6) until IT installs Caddy." }
-    if ($Mode -eq 'Startup') { Write-Line WARN "The service account must be able to READ the certificate and key files." }
+    Write-Line WARN "Secure LAN mode: the account in -User must be able to READ the certificate and key files (check: python -m app.tls check, run as that account)."
 }
 if ($Mode -eq 'Startup') {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -108,18 +106,10 @@ Write-Host "Python  : $script:VenvPythonW"
 Write-Host "Mode    : $Mode as $User; restart check every $RestartCheckMinutes min"
 Write-Host "Kiosk   : $($config.KioskBindHost):$($config.KioskPort)  (LAN mode: $($config.LanEnabled))"
 Write-Host "Staff   : 127.0.0.1:$($config.AdminPort)"
-if ($config.HttpsEnabled) { Write-Host "HTTPS   : https://$($config.HttpsHostname):$($config.HttpsPort)/ on $($config.HttpsBindHost) (Caddy)" }
+if ($config.HttpsEnabled) { Write-Host "HTTPS   : https://$($config.HttpsHostname):$($config.KioskPort)/ (HTTPS only, served by the kiosk)" }
 Write-Host ""
 
-# A proxy task left from an earlier HTTPS configuration is removed when replacing.
-if (-not $config.HttpsEnabled -and $Replace -and
-    (Get-ScheduledTask -TaskPath $script:TaskPath -TaskName $script:ProxyService.Task -ErrorAction SilentlyContinue) -and
-    $PSCmdlet.ShouldProcess("$($script:TaskPath)$($script:ProxyService.Task)", 'Unregister scheduled task (HTTPS mode is off)')) {
-    Unregister-ScheduledTask -TaskPath $script:TaskPath -TaskName $script:ProxyService.Task -Confirm:$false
-    Write-Line OK "Removed $($script:TaskPath)$($script:ProxyService.Task)"
-}
-
-foreach ($svc in (Get-Services $config)) {
+foreach ($svc in $script:Services) {
     $action = New-ScheduledTaskAction -Execute $script:VenvPythonW -Argument $svc.Args `
         -WorkingDirectory $script:BackendDir
     # Repeats indefinitely on Windows 10/11 (no duration given); verify with diagnose.ps1.

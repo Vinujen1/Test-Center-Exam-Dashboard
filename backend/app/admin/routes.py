@@ -13,11 +13,13 @@ Permissions (enforced HERE, server-side, whatever the UI shows):
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Annotated
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.admin import schemas as s
@@ -29,12 +31,20 @@ from app.admin.auth import (
     get_provider,
     require,
 )
-from app.publishing.auth import Permission
+from app.admin.entra import (
+    FLOW_COOKIE,
+    FLOW_COOKIE_PATH,
+    EntraProvider,
+    SignInFailedError,
+)
+from app.publishing.auth import Actor, Permission
 from app.publishing.backend import PublicationBackend
 from app.publishing.errors import MetadataError
 from app.schedule.locations import KNOWN_LOCATIONS_FILE
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1")
+SIGN_IN_PAGE = "/sign-in/"
 UPLOAD_PATH = "/api/v1/drafts"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -83,6 +93,11 @@ def dev_login(body: s.DevLoginIn, request: Request, response: Response) -> s.Ses
         )
     except KeyError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown test identity.") from None
+    _set_session_cookie(response, token, provider.sessions.absolute_seconds)
+    return _session_out(principal)
+
+
+def _set_session_cookie(response: Response, token: str, max_age_seconds: float) -> None:
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -90,22 +105,106 @@ def dev_login(body: s.DevLoginIn, request: Request, response: Response) -> s.Ses
         samesite="strict",  # never sent on cross-site requests
         path="/",
         # The browser may drop it at the absolute limit; the SERVER enforces both limits.
-        max_age=int(provider.sessions.absolute_seconds),
+        max_age=int(max_age_seconds),
         # secure=True is required if the portal is ever served over HTTPS (off loopback).
     )
-    return _session_out(principal)
 
 
-@router.post("/auth/logout", status_code=204)
+def _audit(request: Request, event: str, actor: Actor, **fields: str) -> None:
+    """Sign-in events: who and a reason CODE only (never tokens, codes or claims)."""
+    try:
+        request.app.state.publishing.record_event(event, actor, **fields)
+    except Exception as exc:  # noqa: BLE001 - auditing must not break sign-in/out
+        logger.warning("Could not record %s in the audit log (%s)", event, type(exc).__name__)
+
+
+@router.get("/auth/options", response_model=s.AuthOptionsOut)
+def auth_options(request: Request) -> s.AuthOptionsOut:
+    """Public: which sign-in the portal should offer. Names the mode only, nothing else."""
+    return s.AuthOptionsOut(mode=get_provider(request).mode)
+
+
+def _entra(request: Request) -> EntraProvider:
+    provider = get_provider(request)
+    if not isinstance(provider, EntraProvider):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found.")
+    return provider
+
+
+@router.get("/auth/login", response_class=RedirectResponse, status_code=302)
+def login(request: Request) -> RedirectResponse:
+    """Start Microsoft sign-in (a full-page navigation, not fetch). The flow (state, nonce,
+    PKCE verifier) stays on the server; the browser gets only a random single-use key."""
+    provider = _entra(request)
+    # Entra returns the browser to the REGISTERED host only; a flow started on the other
+    # loopback name would lose its cookie (risk R5). Move there first.
+    origin = provider.config.redirect_origin
+    if f"{request.url.scheme}://{request.headers.get('host', '')}" != origin:
+        return RedirectResponse(f"{origin}{request.url.path}", status_code=302)
+    try:
+        flow_token, authorize_url = provider.begin()
+    except Exception as exc:  # noqa: BLE001 - Microsoft unreachable: say so, generically
+        logger.warning("Staff sign-in could not start (%s)", type(exc).__name__)
+        return RedirectResponse(f"{SIGN_IN_PAGE}?error=unavailable", status_code=302)
+    response = RedirectResponse(authorize_url, status_code=302)
+    response.set_cookie(
+        FLOW_COOKIE,
+        flow_token,
+        httponly=True,
+        samesite="lax",  # Entra's return is a cross-site top-level GET
+        path=FLOW_COOKIE_PATH,
+        max_age=int(provider.flows.ttl_seconds),
+    )
+    return response
+
+
+@router.get("/auth/callback", response_class=RedirectResponse, status_code=302)
+def callback(request: Request) -> RedirectResponse:
+    """Finish Microsoft sign-in (docs/authentication.md §5.4). Success: a NEW session and
+    back to the portal. Any failure: no session, the same generic message, a reason code
+    in the audit log. The query string (authorization code) is never logged."""
+    provider = _entra(request)
+    pairs = request.query_params.multi_items()
+    keys = [key for key, _ in pairs]
+    try:
+        if len(keys) != len(set(keys)):  # a repeated parameter is never legitimate
+            raise SignInFailedError("duplicate_parameter")
+        token, principal = provider.complete(
+            request.cookies.get(FLOW_COOKIE),
+            dict(pairs),
+            previous_token=request.cookies.get(SESSION_COOKIE),
+        )
+    except SignInFailedError as exc:
+        logger.warning("Staff sign-in refused (%s)", exc.reason)
+        _audit(request, "sign_in_denied", Actor(kind="entra", name="unknown"), code=exc.reason)
+        response = RedirectResponse(f"{SIGN_IN_PAGE}?error=signin_failed", status_code=302)
+    else:
+        logger.info("Staff sign-in: %s", principal.actor().name)
+        _audit(request, "sign_in", principal.actor())
+        response = RedirectResponse("/", status_code=302)
+        _set_session_cookie(response, token, provider.sessions.absolute_seconds)
+    response.delete_cookie(FLOW_COOKIE, path=FLOW_COOKIE_PATH, httponly=True, samesite="lax")
+    return response
+
+
+@router.post("/auth/logout", status_code=204, response_model=None)
 def logout(
     request: Request,
-    response: Response,
-    _: Annotated[Principal, Depends(current_principal)],
-) -> None:
+    principal: Annotated[Principal, Depends(current_principal)],
+) -> Response:
+    """Ends the session. Development: 204. Entra: 200 with Microsoft's sign-out URL, which
+    the portal opens so the shared browser does not stay signed in to Microsoft."""
     provider = get_provider(request)
+    response: Response = Response(status_code=204)
     if isinstance(provider, DevSessionProvider):
         provider.sign_out(request.cookies.get(SESSION_COOKIE))
+    elif isinstance(provider, EntraProvider):
+        provider.sign_out(request.cookies.get(SESSION_COOKIE))
+        _audit(request, "sign_out", principal.actor())
+        body = s.LogoutOut(sign_out_url=provider.sign_out_url()).model_dump_json()
+        response = Response(body, status_code=200, media_type="application/json")
     response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return response
 
 
 # ------------------------------------------------------------------ dashboard

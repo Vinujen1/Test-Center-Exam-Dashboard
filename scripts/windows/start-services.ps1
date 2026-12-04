@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-    Starts the student kiosk and the staff portal (and, in secure LAN mode, the HTTPS proxy)
-    if not already running, then checks them.
+    Starts the student kiosk and the staff portal (if not already running), then checks them.
 
 .DESCRIPTION
     * Removes the "stopped by staff" flag left by stop-services.ps1.
@@ -9,8 +8,9 @@
       second copy). Otherwise starts backend\.venv\Scripts\pythonw.exe directly, hidden.
     * A service whose port is already served by this project is left alone (no duplicates).
     * Secure LAN mode (KIOSK_HTTPS_ENABLED=true, docs/lan-mode.md): the certificate is
-      checked first (python -m app.tls check); if it is not usable, Caddy is NOT started and
-      nothing is exposed to the network. The kiosk stays on 127.0.0.1 either way.
+      checked first (python -m app.tls check); if it is not usable the kiosk is NOT started
+      (the kiosk refuses too, exit code 5). The kiosk then serves HTTPS only and is checked
+      at https://<hostname>:<port>/ with full certificate validation by Windows.
     * Never changes schedules, the firewall, certificates, or Windows settings.
 #>
 [CmdletBinding()]
@@ -30,34 +30,12 @@ if (Test-Path -LiteralPath $flag) {
     Write-Line INFO "Cleared the 'stopped by staff' flag."
 }
 
-$services = Get-Services $config
-$ports = @{ kiosk = $config.KioskPort; staff = $config.AdminPort; proxy = $config.HttpsPort }
-$hosts = @{ kiosk = $config.KioskBindHost; staff = '127.0.0.1'; proxy = $config.HttpsBindHost }
+$ports = @{ kiosk = $config.KioskPort; staff = $config.AdminPort }
+$hosts = @{ kiosk = $config.KioskBindHost; staff = '127.0.0.1' }
+$skipped = @()
 
-if (-not $config.HttpsEnabled -and @(Get-ProjectCaddy).Count -gt 0) {
-    Write-Line WARN "The HTTPS proxy (Caddy) is still running although HTTPS mode is now off. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
-}
-
-foreach ($svc in $services) {
-    if ($svc.Key -eq 'proxy') {
-        if (@(Get-ProjectCaddy).Count -gt 0 -or @(Get-ProxyLaunchers).Count -gt 0) {
-            Write-Line OK "$($svc.Name) is already running."
-            continue
-        }
-        if (-not (Test-Path -LiteralPath $script:VenvPython)) {
-            Write-Line FAIL "Python environment not found: $script:VenvPython"
-            continue
-        }
-        Write-Line INFO "Checking the HTTPS certificate configuration..."
-        Push-Location $script:BackendDir
-        try { & $script:VenvPython -m app.tls check | ForEach-Object { Write-Host "         $_" } } finally { Pop-Location }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Line FAIL "$($svc.Name) NOT started: the certificate configuration is not usable (see above). iPads cannot connect until IT fixes it."
-            continue
-        }
-    }
+foreach ($svc in $script:Services) {
     $owners = @(Get-PortOwner $ports[$svc.Key])
-    if ($svc.Key -eq 'proxy') { $owners = @($owners | Where-Object { $_.Address -in @($hosts.proxy, '0.0.0.0', '::') }) }
     if ($owners.Count -gt 0) {
         $ours = @($owners | Where-Object { Test-IsOurServer $_ $svc })
         if ($ours.Count -gt 0) {
@@ -69,6 +47,19 @@ foreach ($svc in $services) {
             Write-Line FAIL "$($svc.Name): port $($ports[$svc.Key]) is used by another program (process $($owners[0].ProcessId)). Not started."
         }
         continue
+    }
+    if ($svc.Key -eq 'kiosk' -and $config.HttpsEnabled) {
+        if (-not (Test-Path -LiteralPath $script:VenvPython)) {
+            Write-Line FAIL "Python environment not found: $script:VenvPython"
+            $skipped += $svc; continue
+        }
+        Write-Line INFO "Secure LAN mode: checking the HTTPS certificate..."
+        Push-Location $script:BackendDir
+        try { & $script:VenvPython -m app.tls check | ForEach-Object { Write-Host "         $_" } } finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Line FAIL "$($svc.Name) NOT started: the certificate configuration is not usable (see above). iPads cannot connect until IT fixes it."
+            $skipped += $svc; continue
+        }
     }
     $task = Get-ScheduledTask -TaskPath $script:TaskPath -TaskName $svc.Task -ErrorAction SilentlyContinue
     if ($task) {
@@ -85,25 +76,26 @@ foreach ($svc in $services) {
 
 # ------------------------------------------------------------------ wait for health
 function Test-ServiceHealth($svc) {
-    if ($svc.Key -eq 'proxy') { return (Test-HttpsHealth $config).Ok }
+    if ($svc.Key -eq 'kiosk') { return (Test-KioskHealth $config) }
     return (Test-Health $hosts[$svc.Key] $ports[$svc.Key])
 }
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
-$pending = @($services)
+$pending = @($script:Services | Where-Object { $skipped -notcontains $_ })
 while ($pending.Count -gt 0 -and (Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
     $pending = @($pending | Where-Object { -not (Test-ServiceHealth $_) })
 }
-foreach ($svc in $services) {
+foreach ($svc in $script:Services) {
+    if ($skipped -contains $svc) { continue }
+    $secure = ($svc.Key -eq 'kiosk' -and $config.HttpsEnabled)
     if ($pending -contains $svc) {
-        if ($svc.Key -eq 'proxy') {
-            $why = (Test-HttpsHealth $config).Detail
-            Write-Line FAIL "$($svc.Name) did not answer within $WaitSeconds s: $why. See logs\proxy.log and logs\caddy-console.log, or run Check-Status.cmd."
+        if ($secure) {
+            Write-Line FAIL "$($svc.Name) did not answer over HTTPS within $WaitSeconds s: $((Test-HttpsHealth $config).Detail). See logs\kiosk.log, or run Check-Status.cmd."
         } else {
             Write-Line FAIL "$($svc.Name) did not answer within $WaitSeconds s. Run Check-Status.cmd for the reason."
         }
-    } elseif ($svc.Key -eq 'proxy') {
-        Write-Line OK "$($svc.Name) is answering on https://$($config.HttpsHostname):$($config.HttpsPort)/ (certificate verified by Windows)"
+    } elseif ($secure) {
+        Write-Line OK "$($svc.Name) is answering on https://$($config.HttpsHostname):$($config.KioskPort)/ (certificate verified by Windows)"
     } else {
         Write-Line OK "$($svc.Name) is answering on http://$($hosts[$svc.Key]):$($ports[$svc.Key])/"
     }

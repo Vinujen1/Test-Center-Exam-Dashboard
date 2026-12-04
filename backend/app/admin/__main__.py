@@ -3,6 +3,9 @@
 Separate process from the kiosk (python -m app). Always 127.0.0.1: the kiosk's
 KIOSK_HOST / KIOSK_LAN_* settings never change where the staff portal listens.
 For local development sign-in set KIOSK_ENV=development and KIOSK_ADMIN_AUTH=development.
+Microsoft sign-in: KIOSK_ADMIN_AUTH=entra plus the KIOSK_ENTRA_* settings from IT
+(docs/authentication.md). If they are missing or unusable the portal does NOT start
+(exit code 2): it never falls back to another sign-in.
 Logs: <project>/logs/staff.log (rotated).
 """
 
@@ -15,8 +18,11 @@ from collections.abc import Sequence
 import uvicorn
 from pydantic import ValidationError
 
+from app.admin.entra import check_entra_ready
+from app.admin.main import install_access_log_redaction
 from app.config import STAFF_BIND_HOST, get_settings
 from app.runtime import (
+    EXIT_INVALID_CONFIG,
     check_bindable,
     clear_config_error,
     configure_logging,
@@ -36,7 +42,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if stopped_by_staff(settings):
         return 0  # stopped on purpose (stop-services.ps1): stay stopped, quietly
     log_file = configure_logging(settings, "staff")
+    if settings.admin_auth == "entra":
+        report = check_entra_ready(settings)
+        for problem_text in report.problems:
+            logger.error("Microsoft sign-in is not usable: %s", problem_text)
+        if report.problems:
+            logger.error("Staff portal NOT started (fails closed). See docs/authentication.md.")
+            return EXIT_INVALID_CONFIG
+        for note in report.warnings:
+            logger.warning("Microsoft sign-in: %s", note)
     clear_config_error(settings, "staff")
+    install_access_log_redaction()
     problem = check_bindable(STAFF_BIND_HOST, settings.admin_port)
     if problem is not None:
         return problem

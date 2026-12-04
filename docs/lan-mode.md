@@ -3,9 +3,9 @@
 This page covers two opt-in ways for iPads to reach the student kiosk:
 
 - **Plain-HTTP LAN mode** (`KIOSK_LAN_ENABLED`, below): quick network tests, synthetic data only.
-- **Secure LAN mode** (`KIOSK_HTTPS_ENABLED`, [further down](#secure-lan-mode-https-through-caddy)):
-  HTTPS with an IT-issued certificate through the Caddy reverse proxy. This is the mode
-  intended for eventual approved use.
+- **Secure LAN mode** (`KIOSK_HTTPS_ENABLED`, [further down](#secure-lan-mode-https)):
+  the kiosk itself serves HTTPS with an IT-issued certificate. No extra software. This is
+  the mode intended for eventual approved use.
 
 They are mutually exclusive; the application refuses to start with both turned on.
 Neither moves any examination data off the laptop.
@@ -161,7 +161,7 @@ Set `KIOSK_LAN_ENABLED=false` (or delete both `KIOSK_LAN_*` lines), restart
 
 ---
 
-# Secure LAN mode (HTTPS through Caddy)
+# Secure LAN mode (HTTPS)
 
 **Status: implemented and tested with synthetic data; needs the IT items in step 1 before
 use.** Real student records additionally need the privacy/security sign-off and Entra staff
@@ -169,44 +169,45 @@ sign-in listed under *Production prerequisites* above.
 
 ## How it works
 
+The student kiosk (`python -m app`) serves HTTPS **itself**, using uvicorn's built-in TLS
+(`ssl_certfile` / `ssl_keyfile`). Nothing else is installed: no Caddy, IIS or Nginx.
+
 ```
-iPad (Safari) --HTTPS 443--> Caddy on <LAN IP>  --HTTP--> kiosk on 127.0.0.1:8000
-                              (only network-facing         (never reachable from
-                               service; IT certificate)      the network)
-Laptop browser -----------------------------------------> Staff Portal 127.0.0.1:8100
+iPad (Safari) --HTTPS--> kiosk on <KIOSK_HTTPS_BIND_HOST>:8000   (one listener, HTTPS only)
+Laptop browser --HTTP--> Staff Portal on 127.0.0.1:8100            (never on the network)
 ```
 
-| | Off (default) | `KIOSK_HTTPS_ENABLED=true` |
-|---|---|---|
-| Student kiosk binds to | `127.0.0.1:8000` | `127.0.0.1:8000` (**never** the LAN) |
-| Network-facing service | none | Caddy, `KIOSK_HTTPS_BIND_HOST:443`, TCP only |
-| iPad address | (n/a) | `https://<KIOSK_HTTPS_HOSTNAME>/` |
-| Accepted `Host` headers | `127.0.0.1`, `localhost` | the same plus exactly `KIOSK_HTTPS_HOSTNAME` |
-| Plain-HTTP LAN listener | n/a | refused (`KIOSK_LAN_ENABLED` must be false) |
-| Staff Portal | `127.0.0.1:8100` | `127.0.0.1:8100` (never proxied) |
-| `/api/docs` | dev only | always off |
-| Publishing, Excel import, lookups | unchanged | unchanged |
+| | HTTP (default) | Plain-HTTP LAN | **Secure LAN (`KIOSK_HTTPS_ENABLED=true`)** |
+|---|---|---|---|
+| Kiosk listens on | `127.0.0.1:8000` | `KIOSK_LAN_HOST:8000` | exactly `KIOSK_HTTPS_BIND_HOST:8000` (never `0.0.0.0`) |
+| Protocol | HTTP | HTTP | **HTTPS only**: no plain-HTTP listener exists |
+| iPad / browser address | `http://127.0.0.1:8000/` | `http://<ip>:8000/` | `https://<KIOSK_HTTPS_HOSTNAME>:8000/` |
+| Accepted `Host` names | `127.0.0.1`, `localhost` | + the LAN IP | **only** `KIOSK_HTTPS_HOSTNAME` (not the IP, not localhost) |
+| Auto-reload, `/api/docs` | dev only | off | **off**, even with `KIOSK_ENV=development` |
+| HSTS header | no | no | `max-age=31536000` (this hostname only) |
+| Staff Portal | `127.0.0.1:8100` | `127.0.0.1:8100` | `127.0.0.1:8100` (HTTP, local only, unchanged) |
+| Publishing, Excel import, lookups, rate limit | unchanged | unchanged | unchanged |
 
-What Caddy does (`deploy/caddy/Caddyfile`, no secrets in it): HTTPS on one address and
-port with IT's certificate, TLS 1.2+; HSTS for one year (this hostname only); `Server`
-header removed; request bodies over 64 KB refused; forwards to `127.0.0.1:KIOSK_PORT`.
-What it does **not** do: no plain-HTTP port or redirect, no HTTP/3 (UDP), no admin API,
-no automatic/ACME certificates, no OCSP lookups, no connection to the internet.
+TLS settings: TLS 1.2 minimum (TLS 1.3 preferred); for TLS 1.2 only forward-secret AEAD
+ciphers (`ECDHE+AESGCM:ECDHE+CHACHA20`); the whole certificate chain in the file is sent;
+no `Server` header; `X-Forwarded-*` never trusted.
 
-Fail-closed rules (all tested):
+Fail-closed rules (all tested). The kiosk does **not** start if:
 
-- `KIOSK_HTTPS_ENABLED=true` without hostname, bind IP, certificate **and** key: no
-  service starts (`backend\.env` invalid, exit code 2).
-- Hostname must be one fully-qualified DNS name: no IP, wildcard, port or `https://`.
-- Bind IP must be one private IPv4 (never `0.0.0.0`, loopback, public or link-local).
-- Certificate and key must be absolute paths **outside the project folder** (they can then
-  never be committed, backed up with the code, or served).
-- Before Caddy starts, `python -m app.tls check` must pass: PEM files, key matches the
-  certificate, currently valid, the hostname is in its Subject Alternative Names, issued for
-  server authentication, unencrypted key. Otherwise Caddy is **not** started (exit code 5)
-  and nothing is exposed. It warns if the certificate expires within 30 days, is
-  self-signed, or lacks intermediates.
-- Certificate validation is never bypassed: no script, test or setting skips it.
+- any of hostname, bind IP, certificate or key is missing (exit code 2);
+- `KIOSK_LAN_ENABLED` is also true (exit code 2);
+- the hostname is not one fully-qualified DNS name (no IP, wildcard, port or `https://`);
+- the bind IP is not one private IPv4 address (`0.0.0.0`, loopback, public, link-local refused);
+- the certificate or key path is relative or **inside the project folder** (so they can
+  never be committed, copied with the code, or served);
+- the certificate check fails (exit code 5): files missing or not PEM, key does not match
+  the certificate, expired or not yet valid, hostname not in its Subject Alternative
+  Names, not issued for server authentication, password-protected key, or a key inside
+  the certificate file.
+
+It warns (but starts) if the certificate expires within 30 days, is self-signed, or has
+no intermediate certificates. Certificate validation is never bypassed anywhere: not in
+the app, the scripts, or the tests.
 
 ## 1. What IT must provide or approve (do not do these yourself)
 
@@ -214,39 +215,38 @@ Fail-closed rules (all tested):
 |---|---|
 | Hostname | e.g. `testcentre-kiosk.<internal domain>` (the example names in this repo are fictitious) |
 | Fixed address | DHCP reservation for the laptop's Wi-Fi/Ethernet adapter, or a static IP |
-| DNS record | `A` record: hostname -> that address, resolvable from the iPads' network |
-| Certificate | Server certificate for the hostname (SAN), PEM, **full chain** (server certificate first), from a CA the iPads trust |
-| Private key | PEM, **unencrypted** (Caddy cannot prompt for a password), delivered securely |
-| iPad trust | If the CA is internal: CA certificate installed and *fully trusted* on both iPads by device management. Never by clicking past a warning |
+| DNS record | `A` record: hostname -> that address, resolvable from the iPads' network **and** the laptop |
+| Certificate | Server certificate for the hostname (in its SAN), PEM, **full chain** (server certificate first, then intermediates), from a CA the iPads trust |
+| Private key | PEM, **unencrypted** (the unattended service cannot type a password), delivered securely |
+| iPad trust | If the CA is internal: its CA certificate installed and *fully trusted* on both iPads by device management. Never by tapping past a warning |
 | Laptop trust | The same CA trusted by the laptop (domain-joined laptops usually already do), so `Check-Status.cmd` can verify HTTPS |
-| Caddy | Caddy v2.8 or newer (`caddy.exe`), from caddyserver.com or IT's software catalogue |
-| Firewall | Inbound **TCP 443** allowed to `KIOSK_HTTPS_BIND_HOST` only, ideally only from the two iPads; old port-8000 rule removed; never port 8100 |
+| Firewall | Inbound **TCP 8000** to `KIOSK_HTTPS_BIND_HOST`, for the venv's `python.exe`, ideally only from the two iPads. Never port 8100 |
 | Wi-Fi | Device-to-device traffic between the iPads and the laptop allowed (no client isolation) |
 | Approval | Network/security approval for the service; privacy approval before real records |
 
-Example firewall rule for IT (names/addresses are examples):
+Example firewall rule for IT (names/addresses are examples). If the plain-HTTP test rule
+from the section above exists, it already covers TCP 8000; IT may keep, rename or replace it:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Exam Kiosk HTTPS (TCP 443, 2 iPads)" `
+New-NetFirewallRule -DisplayName "Exam Kiosk HTTPS (TCP 8000, 2 iPads)" `
   -Direction Inbound -Action Allow -Protocol TCP `
-  -LocalAddress <LAN-IP> -LocalPort 443 -RemoteAddress <IPAD1_IP>,<IPAD2_IP> `
-  -Program "C:\Program Files\Caddy\caddy.exe" -Profile Domain,Private
-Remove-NetFirewallRule -DisplayName "Exam Kiosk LAN test (TCP 8000, 2 iPads)"   # old HTTP rule
+  -LocalAddress <LAN-IP> -LocalPort 8000 -RemoteAddress <IPAD1_IP>,<IPAD2_IP> `
+  -Profile Domain,Private
 ```
 
-## 2. Install and configure (laptop, from `backend\`)
+## 2. Install and configure (laptop, PowerShell, from `backend\`)
 
-1. Install the certificate-check package (once per `.venv`):
+1. Install the certificate-check package (once per `.venv`; nothing else is installed):
 
    ```powershell
    .\.venv\Scripts\python.exe -m pip install -e ".[https]"
    ```
 
 2. Store IT's files **outside the project**, readable only by the account that runs the
-   services (and administrators), e.g. `C:\ProgramData\TestCentre\tls\`:
-   `kiosk-fullchain.pem` and `kiosk-key.pem`. Never e-mail the key, never put it in the
-   project, OneDrive or a backup of the code. (`.gitignore` also excludes `*.pem/*.key/*.pfx`.)
-   If IT supplies a `.pfx`, ask IT to convert it to PEM files: do not do it on a shared machine.
+   services (and administrators), e.g. `C:\ProgramData\TestCentre\tls\kiosk-fullchain.pem`
+   and `kiosk-key.pem`. Never e-mail the key, never put it in the project, OneDrive or a
+   backup of the code (`.gitignore` also excludes `*.pem`, `*.key`, `*.pfx`). If IT
+   supplies a `.pfx`, ask IT for PEM files instead.
 
 3. Edit `backend\.env` (see `.env.example`):
 
@@ -254,11 +254,10 @@ Remove-NetFirewallRule -DisplayName "Exam Kiosk LAN test (TCP 8000, 2 iPads)"   
    KIOSK_LAN_ENABLED=false
    KIOSK_HTTPS_ENABLED=true
    KIOSK_HTTPS_HOSTNAME=testcentre-kiosk.example.ca
-   KIOSK_HTTPS_BIND_HOST=<LAN-IP from IT's reservation>
+   KIOSK_HTTPS_BIND_HOST=<the laptop's reserved LAN IP>
    KIOSK_TLS_CERT_FILE=C:/ProgramData/TestCentre/tls/kiosk-fullchain.pem
    KIOSK_TLS_KEY_FILE=C:/ProgramData/TestCentre/tls/kiosk-key.pem
-   # only if caddy.exe is not on PATH:
-   KIOSK_CADDY_EXE=C:/Program Files/Caddy/caddy.exe
+   KIOSK_PORT=8000
    ```
 
 4. Check the certificate (read-only; prints public details only):
@@ -274,51 +273,52 @@ Remove-NetFirewallRule -DisplayName "Exam Kiosk LAN test (TCP 8000, 2 iPads)"   
 
 ## 3. Start, stop, status
 
-| Action | Command (unchanged) | In HTTPS mode it also... |
+The same scripts as always; in secure mode they adapt automatically.
+
+| Action | Command | In secure LAN mode it also... |
 |---|---|---|
-| Start | `scripts\windows\Start-TestCentre.cmd` | checks the certificate; starts Caddy only if it passes; verifies `https://<hostname>/api/health` with full certificate validation |
-| Stop | `scripts\windows\Stop-TestCentre.cmd` | ends the proxy launcher and **every** Caddy started with this project's Caddyfile (even after HTTPS was turned off); other Caddy instances are untouched |
-| Status | `scripts\windows\Check-Status.cmd` | reports Caddy, its listening address, HTTPS health, certificate expiry, DNS, that port 8000 is loopback-only, and old firewall rules |
-| Autostart | `install-startup-tasks.ps1 -Replace` (admin/IT) | adds a third task `\TestCentre\HttpsProxy`; removes it again with `-Replace` when HTTPS is off |
+| Start | `scripts\windows\Start-TestCentre.cmd` | runs `app.tls check` first and does **not** start the kiosk if it fails (the Staff Portal still starts); then verifies `https://<hostname>:8000/api/health` with full certificate validation by Windows |
+| Stop | `scripts\windows\Stop-TestCentre.cmd` | nothing extra: the kiosk is the same single Python process |
+| Status | `scripts\windows\Check-Status.cmd` | reports: kiosk listening only on the bind IP; HTTPS answering with a certificate this laptop trusts; plain HTTP **not** answered; certificate check; DNS; bind IP assigned; firewall rules; a kiosk still running with old settings |
+| Autostart | `install-startup-tasks.ps1` (admin/IT) | unchanged tasks; warns that the task account must be able to read the key |
 
-Manual fallback (three terminals, from `backend\`):
-
-```powershell
-.\.venv\Scripts\python.exe -m app            # kiosk, 127.0.0.1:8000
-.\.venv\Scripts\python.exe -m app.admin      # staff portal, 127.0.0.1:8100
-.\.venv\Scripts\python.exe -m app.proxy      # checks certificate, then runs Caddy
-```
-
-Process safety: `python -m app.proxy` ties Caddy to itself with a Windows job object, so
-if the launcher is ended in any way (Task Scheduler, `Stop-Process -Force`, Ctrl+C) Caddy
-ends too: no orphaned listener. A second start is refused because the port is in use
-(exit 3); Task Scheduler never starts a second copy. Logs: `logs\proxy.log` (launcher),
-`logs\caddy.log` (Caddy warnings/errors), `logs\caddy-console.log` (Caddy start-up errors).
-
-Exit codes of `python -m app.proxy`: 2 invalid `.env` or HTTPS off, 3 port 443 in use,
-4 bind IP not assigned (after waiting `KIOSK_HTTPS_WAIT_SECONDS`), 5 certificate not
-usable, 6 `caddy.exe` not found; anything else is Caddy's own exit code.
-
-## 4. Testing the reverse proxy with synthetic records
-
-**A. Automated, no network, no system changes** (needs `caddy.exe`, installed or
-approved by IT):
+Manual fallback (two terminals, from `backend\`):
 
 ```powershell
-$env:KIOSK_TEST_CADDY_EXE = "C:\Program Files\Caddy\caddy.exe"
-.\.venv\Scripts\python.exe -m pytest tests\test_caddy_integration.py -v
+.\.venv\Scripts\python.exe -m app --no-reload   # kiosk: HTTPS on <bind IP>:8000
+.\.venv\Scripts\python.exe -m app.admin         # staff portal: http://127.0.0.1:8100
 ```
 
-This runs the real Caddyfile on `127.0.0.1` with a throwaway CA and certificate created in a
-temp folder (never trusted system-wide) in front of the real kiosk app holding one synthetic
-student (`999300001`). It proves: HTTPS reaches the API; a synthetic lookup works through
-the proxy; HSTS present, `Server` hidden; an untrusted certificate is rejected by a
-validating client; the wrong hostname is rejected; plain HTTP to the HTTPS port is not
-served; Staff Portal routes are not proxied. Without Caddy these 6 tests are skipped.
+The kiosk log (`logs\kiosk.log`) shows `SECURE LAN MODE: HTTPS only on <ip>:8000 ...`
+with the certificate expiry date, or `TLS: ...` lines explaining why it refused to start.
+Exit codes: 2 invalid `.env`, 3 port 8000 in use, 4 bind IP not assigned (after waiting
+`KIOSK_LAN_WAIT_SECONDS`), 5 certificate not usable.
 
-**B. End to end on the campus network (after step 1 is complete)**
+On the laptop itself, open the kiosk at `https://<hostname>:8000/` too:
+`http://127.0.0.1:8000/` does not exist in this mode.
 
-1. `backend\.env` configured as in step 2; `python -m app.tls check` = OK.
+## 4. Testing with synthetic records
+
+### A. Automated (no network, no IT, nothing installed or trusted)
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_https_mode.py tests\test_windows_scripts.py -v
+```
+
+These start the **real** kiosk with the same TLS options as `python -m app`, on
+`127.0.0.1` and a random port, with a throwaway test CA and certificate created in a temp
+folder (never trusted system-wide), holding one synthetic student (`999300001`). They prove:
+HTTPS health and synthetic lookups work (found and not-found); HSTS present, `Server`
+hidden; plain HTTP gets no answer from the HTTPS listener; a client without the test CA,
+and a client expecting another name, both reject the certificate; IP/localhost `Host`
+headers are refused; HTTP development mode still works; bad certificates (wrong name,
+expired, not yet valid, not server-auth, encrypted or mismatched key, missing) stop
+start-up before anything binds; the Staff Portal stays on `127.0.0.1:8100`; and the
+Windows scripts' HTTPS check reports an untrusted certificate instead of skipping it.
+
+### B. On the laptop and both iPads (after step 1 is complete)
+
+1. `backend\.env` as in step 2; `python -m app.tls check` = OK; DNS correct.
 2. Publish a **synthetic** schedule for today (numbers 999xxxxxx are reserved, never real):
 
    ```powershell
@@ -328,67 +328,69 @@ served; Staff Portal routes are not proxied. Without Caddy these 6 tests are ski
 
    then Staff Portal (`http://127.0.0.1:8100`) > Drafts > validate > Publish, and note one
    student number from the draft preview.
-3. `Start-TestCentre.cmd`: all three services `OK`, the proxy line says
-   "certificate verified by Windows". `Check-Status.cmd`: no FAIL.
-4. On the laptop:
+3. `Stop-TestCentre.cmd`, then `Start-TestCentre.cmd`: both services `OK`; the kiosk line
+   says "certificate verified by Windows". `Check-Status.cmd`: no FAIL; in particular
+   "Plain HTTP on port 8000 gets no answer (HTTPS only)".
+4. On the laptop (never add `-k`/`--insecure`: a certificate error is a finding for IT):
 
    ```powershell
-   curl.exe -i https://testcentre-kiosk.example.ca/api/health          # 200, strict-transport-security
-   curl.exe -i http://<LAN-IP>:8000/api/health                         # must FAIL to connect
-   curl.exe -i https://<LAN-IP>/api/health                             # must FAIL: name not in certificate
+   curl.exe -i https://testcentre-kiosk.example.ca:8000/api/health   # 200 + strict-transport-security
+   curl.exe -i http://<LAN-IP>:8000/api/health                       # must FAIL (empty reply / reset)
+   curl.exe -i https://<LAN-IP>:8000/api/health                      # must FAIL: IP not in certificate
+   curl.exe -i http://127.0.0.1:8000/api/health                      # must FAIL: not listening there
+   curl.exe -i http://127.0.0.1:8100/api/health                      # 200: Staff Portal, local
    ```
 
-   Do not add `-k`/`--insecure`: a certificate error is a finding to report to IT.
-5. On **each iPad**, at its real location: Safari, `https://testcentre-kiosk.example.ca/`.
-   The padlock shows with **no warning**; tap it to see the certificate is issued to that
-   name. Look up the synthetic number: same result as the Staff Portal preview.
-6. Negative checks from each iPad (all must fail): `http://<LAN-IP>:8000/`,
-   `https://<LAN-IP>:8100/`, `http://<LAN-IP>:8100/`, `https://<LAN-IP>/` (certificate
-   warning: tap **Back**, never "visit this website").
-7. Publish a change (e.g. room) and confirm both iPads show it within 5 s; roll back and
-   confirm both revert.
-8. Afterwards remove the synthetic schedule by rolling back / publishing the real one
-   through the Staff Portal as usual.
+5. On **each iPad**, at its real location, in Safari: `https://testcentre-kiosk.example.ca:8000/`.
+   The padlock shows with **no warning**; tap *aA* > *Website settings* / the padlock to
+   confirm the certificate is issued to that name. Look up the synthetic number: the same
+   exam as the Staff Portal preview. Look up `999999999`: "no exams found".
+6. Negative checks from each iPad (all must fail):
+   `http://testcentre-kiosk.example.ca:8000/` (no page),
+   `https://<LAN-IP>:8000/` (certificate warning: tap **Back**, never "visit this website"),
+   `http://<LAN-IP>:8100/` and `https://testcentre-kiosk.example.ca:8100/` (no connection).
+7. Publish a change (e.g. room) and confirm both iPads show it within 5 s; roll back in
+   Versions and confirm both revert.
+8. Afterwards roll back / publish the real schedule through the Staff Portal as usual.
 
 ## 5. Troubleshooting (HTTPS)
 
 | Symptom | Cause and action |
 |---|---|
-| Start says "certificate configuration is not usable" | Run `python -m app.tls check`; it names the problem (expired, wrong name, key mismatch, encrypted key, not PEM). Ask IT for corrected files. |
-| Services refuse to start, `startup-error.log` mentions `KIOSK_HTTPS_*` | A required value is missing/invalid, or `KIOSK_LAN_ENABLED` is also true. Fix `backend\.env`. |
-| Proxy exit code 6 | `caddy.exe` not installed or `KIOSK_CADDY_EXE` wrong. |
-| Proxy exit code 4 | Laptop does not have `KIOSK_HTTPS_BIND_HOST` (IP changed / Wi-Fi off). IT must fix the reservation **and** DNS. |
-| Proxy exit code 3 | Port 443 already in use: another web server (IIS, another Caddy, Skype-era software). `Get-NetTCPConnection -LocalPort 443 -State Listen`. |
-| `Check-Status`: HTTPS "certificate NOT trusted by this laptop" | The laptop does not trust IT's CA, or the chain lacks intermediates. Ask IT; do not install CAs yourself. |
-| iPad: "This connection is not private" | iPad does not trust the CA (needs device-management profile), wrong name typed, or certificate expired. **Never** tap through. |
-| iPad: "Safari can't find the server" | DNS: the iPad's network cannot resolve the hostname. Ask IT. |
-| iPad times out | Firewall rule for 443 missing/limited to other IPs, Wi-Fi client isolation, or proxy not running. |
-| HTTP 400 "Invalid host header" | The URL used an IP address or another name; use exactly `https://<KIOSK_HTTPS_HOSTNAME>/`. |
-| Page loads, lookups say unavailable | No schedule published for today, or the shared rate limit (30/min) hit: same as HTTP mode. |
-| `Check-Status`: "kiosk accepts plain HTTP on a network address" | It is still running with old LAN settings: Stop-TestCentre, then Start-TestCentre. |
-| `Check-Status`: "old plain-HTTP firewall rule still enabled" | Ask IT to remove the port-8000 rule. |
+| Start: "certificate configuration is not usable"; kiosk exit code 5 | Run `python -m app.tls check`; it names the problem (expired, wrong name, key mismatch, encrypted key, not PEM, file missing/unreadable). Ask IT for corrected files. |
+| `logs\kiosk-startup-error.log` mentions `KIOSK_HTTPS_*` / `KIOSK_TLS_*` | A value is missing/invalid, a path is relative or inside the project, or `KIOSK_LAN_ENABLED` is also true. Fix `backend\.env`. |
+| Exit code 4 / "not assigned to this computer" | The laptop does not have `KIOSK_HTTPS_BIND_HOST` (IP changed, Wi-Fi off). IT must fix the reservation **and** DNS. |
+| Exit code 3 / port 8000 in use | The kiosk is already running (Check-Status), or another program uses 8000. |
+| Check-Status: "certificate NOT trusted by this laptop" | The laptop does not trust IT's CA, or the chain lacks intermediates. Ask IT; do not install CAs yourself. |
+| Check-Status: "Plain HTTP on port 8000 is answered" / "started WITHOUT HTTPS mode" | An old HTTP kiosk is still running: Stop-TestCentre, then Start-TestCentre. |
+| iPad: "This connection is not private" | iPad does not trust the CA (needs device-management profile), the IP was typed instead of the name, or the certificate expired. **Never** tap through. |
+| iPad: "Safari can't find the server" | DNS: the iPads' network cannot resolve the hostname. Ask IT. |
+| iPad: page never loads / times out | Firewall rule for TCP 8000 missing or limited to other IPs, Wi-Fi client isolation, or kiosk not running. |
+| iPad: "Safari can't open the page ... network connection was lost" with `http://` | Expected: plain HTTP is not served. Use `https://`. |
+| HTTP 400 "Invalid host header" | The URL used the IP address or another name; use exactly `https://<KIOSK_HTTPS_HOSTNAME>:8000/`. |
+| Page loads, lookups say unavailable | No schedule published for today, or the shared 30-per-minute limit: same as HTTP mode. |
 | Certificate expires within 30 days (WARN) | Ask IT to renew; replace both files, then Stop/Start. |
+| Laptop browser: `http://127.0.0.1:8000` no longer works | Expected in secure mode; use `https://<hostname>:8000/`. |
 
 ## 6. Moving secure LAN mode to another Windows laptop
 
-The certificate is tied to the **hostname**, not the laptop, but the DNS record and the
-firewall rule are tied to the **laptop's address**. Do not copy the private key yourself.
+The certificate belongs to the **hostname**, but the DNS record, DHCP reservation and
+firewall rule belong to the **laptop**. Never copy the private key yourself.
 
 1. Follow README section 5 (code, `.venv`, both frontend builds, `data\` backup) and test on
    localhost first with `KIOSK_HTTPS_ENABLED=false`.
-2. Install the extra: `pip install -e ".[https]"`. IT installs Caddy.
-3. IT: DHCP reservation for the new laptop, DNS record updated to its address, firewall rule
-   on the new laptop, CA trusted by the new laptop; certificate and key delivered to
+2. `pip install -e ".[https]"` in the new `.venv`.
+3. IT: reservation for the new laptop, DNS record moved to its address, firewall rule on the
+   new laptop, CA trusted by the new laptop; certificate and key delivered to
    `C:\ProgramData\TestCentre\tls\` with restricted permissions (or a new certificate).
-4. On the **old** laptop: Stop-TestCentre, `uninstall-startup-tasks.ps1`, and IT deletes
-   the key file and removes its firewall rule. Two laptops must never answer for the same
-   name at once.
-5. On the new laptop: update `KIOSK_HTTPS_BIND_HOST` (and the TLS paths if different), run
+4. On the **old** laptop: Stop-TestCentre, `uninstall-startup-tasks.ps1`; IT deletes the key
+   file and its firewall rule. Two laptops must never answer for the same name at once.
+5. On the new laptop: set `KIOSK_HTTPS_BIND_HOST` (and the TLS paths if different), run
    `python -m app.tls check`, then section 4 B.
 
 ## 7. Turning secure LAN mode off
 
-Set `KIOSK_HTTPS_ENABLED=false`, run Stop-TestCentre then Start-TestCentre (stop ends Caddy
-even though HTTPS is now off), `install-startup-tasks.ps1 -Replace` if tasks are installed,
-and ask IT to disable the 443 rule. iPads that visited the site remember HTTPS for this
-hostname for one year (HSTS): they will refuse a plain-HTTP version of that name.
+Set `KIOSK_HTTPS_ENABLED=false`, run Stop-TestCentre then Start-TestCentre, and ask IT to
+disable the firewall rule if it is no longer needed. The kiosk returns to
+`http://127.0.0.1:8000/`. iPads that visited the site remember HTTPS for this hostname for
+one year (HSTS): they will refuse a plain-HTTP version of that name.

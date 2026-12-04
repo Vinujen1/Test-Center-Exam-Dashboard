@@ -118,6 +118,7 @@ def create_app(
             "bind_host": settings.kiosk_bind_host,
             "lan_enabled": settings.lan_enabled,
             "https_enabled": settings.https_enabled,
+            "https_hostname": settings.https_hostname,
             "frontend_dist": str(settings.frontend_dist),
             "frontend_build_found": frontend_ok,
             "schedule_override": settings.schedule_path is not None,
@@ -164,7 +165,9 @@ def create_app(
     # Localhost, plus the configured LAN address only when LAN mode is explicitly on.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.kiosk_allowed_hosts)
     app.add_middleware(
-        SecurityHeadersMiddleware, relax_csp_for_docs=settings.kiosk_api_docs_enabled
+        SecurityHeadersMiddleware,
+        relax_csp_for_docs=settings.kiosk_api_docs_enabled,
+        hsts=settings.https_enabled,
     )
 
     return app

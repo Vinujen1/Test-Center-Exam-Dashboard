@@ -10,7 +10,14 @@ import {
   type ReactNode,
 } from "react";
 
-import { ApiError, api, setCsrfToken, setSessionListener, type Session } from "./api";
+import {
+  ApiError,
+  api,
+  isMicrosoftSignOutUrl,
+  setCsrfToken,
+  setSessionListener,
+  type Session,
+} from "./api";
 
 export type SessionState =
   | { status: "loading" }
@@ -116,11 +123,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [load]);
 
   const signOut = useCallback(async () => {
+    let signOutUrl: string | null = null;
     try {
-      await api.logout();
+      signOutUrl = (await api.logout())?.sign_out_url ?? null;
     } finally {
       end("signed-out");
     }
+    // Microsoft sign-in: also sign this shared browser out of Microsoft.
+    if (signOutUrl && isMicrosoftSignOutUrl(signOutUrl)) window.location.assign(signOutUrl);
   }, [end]);
 
   const expire = useCallback(async () => {

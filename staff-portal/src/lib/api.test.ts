@@ -54,3 +54,23 @@ describe("session listener", () => {
     expect(listener.onActivity).not.toHaveBeenCalled();
   });
 });
+
+describe("Microsoft sign-out address check", () => {
+  it("accepts only Microsoft's own sign-out page over HTTPS", async () => {
+    const { isMicrosoftSignOutUrl } = await import("./api");
+    expect(
+      isMicrosoftSignOutUrl(
+        "https://login.microsoftonline.com/00000000-0000-4000-8000-000000000001/oauth2/v2.0/logout",
+      ),
+    ).toBe(true);
+    for (const url of [
+      "http://login.microsoftonline.com/t/oauth2/v2.0/logout",
+      "https://login.microsoftonline.com.evil.example/t/oauth2/v2.0/logout",
+      "https://evil.example/oauth2/v2.0/logout",
+      "javascript:alert(1)",
+      "/sign-in/",
+    ]) {
+      expect(isMicrosoftSignOutUrl(url)).toBe(false);
+    }
+  });
+});

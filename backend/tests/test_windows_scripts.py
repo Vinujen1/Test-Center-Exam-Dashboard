@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from app.config import PROJECT_ROOT
+from tests.conftest import make_settings
+from tests.https_server import running_kiosk
+from tests.tls_factory import HOSTNAME, make_ca, make_server_cert
 
 SCRIPTS = PROJECT_ROOT / "scripts" / "windows"
 POWERSHELL = shutil.which("powershell.exe")
@@ -80,109 +82,90 @@ def _probe(tmp_path: Path, env_lines: str, body: str) -> dict[str, object]:
     return json.loads(out)  # type: ignore[no-any-return]
 
 
-def test_https_config_keeps_kiosk_on_loopback_and_adds_proxy(tmp_path: Path) -> None:
+def test_https_config_binds_the_configured_address(tmp_path: Path) -> None:
     result = _probe(
         tmp_path,
-        "KIOSK_LAN_ENABLED=false\nKIOSK_LAN_HOST=10.150.34.72\nKIOSK_HTTPS_ENABLED=true\n"
+        "KIOSK_LAN_ENABLED=false\nKIOSK_LAN_HOST=10.150.34.99\nKIOSK_HTTPS_ENABLED=true\n"
         "KIOSK_HTTPS_HOSTNAME=Kiosk.TestCentre.Example\nKIOSK_HTTPS_BIND_HOST=10.150.34.72\n",
         """$c = Read-KioskConfig
 @{ bind = $c.KioskBindHost; https = $c.HttpsEnabled; name = $c.HttpsHostname;
-   port = $c.HttpsPort; admin = $c.AdminPort;
-   services = @(Get-Services $c | ForEach-Object { $_.Key }) } | ConvertTo-Json -Compress""",
+   port = $c.KioskPort; admin = $c.AdminPort;
+   services = @($script:Services | ForEach-Object { $_.Key }) } | ConvertTo-Json -Compress""",
     )
     assert result == {
-        "bind": "127.0.0.1",
+        "bind": "10.150.34.72",
         "https": True,
         "name": "kiosk.testcentre.example",
-        "port": 443,
+        "port": 8000,
         "admin": 8100,
-        "services": ["kiosk", "staff", "proxy"],
+        "services": ["kiosk", "staff"],  # no extra process in HTTPS mode
     }
 
 
 def test_http_modes_unchanged(tmp_path: Path) -> None:
     body = """$c = Read-KioskConfig
-@{ bind = $c.KioskBindHost; services = @(Get-Services $c | ForEach-Object { $_.Key }) } | ConvertTo-Json -Compress"""
+@{ bind = $c.KioskBindHost; https = $c.HttpsEnabled } | ConvertTo-Json -Compress"""
     default = _probe(tmp_path, "KIOSK_ENV=development\n", body)
-    assert default == {"bind": "127.0.0.1", "services": ["kiosk", "staff"]}
+    assert default == {"bind": "127.0.0.1", "https": False}
     lan = _probe(tmp_path, "KIOSK_LAN_ENABLED=true\nKIOSK_LAN_HOST=10.150.34.72\n", body)
-    assert lan == {"bind": "10.150.34.72", "services": ["kiosk", "staff"]}
+    assert lan == {"bind": "10.150.34.72", "https": False}
 
 
 def test_process_identification(tmp_path: Path) -> None:
-    """Listener matching, and the command-line searches stop-services.ps1 relies on."""
-    backend = PROJECT_ROOT / "backend"
-    caddyfile = PROJECT_ROOT / "deploy" / "caddy" / "Caddyfile"
+    """The listener matching start/stop/diagnose rely on: only OUR two servers."""
     result = _probe(
         tmp_path,
         "",
-        f"""
-function Get-CimInstance {{  # stub: a fixed process table, nothing real is touched
-  @(
-    [pscustomobject]@{{ ProcessId = 10; ParentProcessId = 1; CommandLine = '"{backend}\\.venv\\Scripts\\pythonw.exe" -m app.proxy' }},
-    [pscustomobject]@{{ ProcessId = 11; ParentProcessId = 10; CommandLine = '"C:\\Python312\\pythonw.exe" -m app.proxy' }},
-    [pscustomobject]@{{ ProcessId = 12; ParentProcessId = 1; CommandLine = '"C:\\Other\\pythonw.exe" -m app.proxy' }},
-    [pscustomobject]@{{ ProcessId = 20; ParentProcessId = 11; CommandLine = '"C:\\Program Files\\Caddy\\caddy.exe" run --config {caddyfile} --adapter caddyfile' }},
-    [pscustomobject]@{{ ProcessId = 21; ParentProcessId = 1; CommandLine = 'caddy.exe run --config C:\\elsewhere\\Caddyfile' }}
-  )
-}}
-function Owner($cmd) {{ [pscustomobject]@{{ CommandLine = $cmd }} }}
-$kioskCmd = Owner '"C:\\Python312\\pythonw.exe" -m app --no-reload'
-$staffCmd = Owner '"C:\\Python312\\pythonw.exe" -m app.admin'
-$proxyCmd = Owner '"C:\\Python312\\pythonw.exe" -m app.proxy'
-$caddyCmd = Owner ('"C:\\Program Files\\Caddy\\caddy.exe" run --config {caddyfile} --adapter caddyfile')
-$k = $script:Services[0]; $s = $script:Services[1]; $p = $script:ProxyService
-@{{
-  kiosk = @((Test-IsOurServer $kioskCmd $k), (Test-IsOurServer $kioskCmd $s), (Test-IsOurServer $kioskCmd $p))
+        r"""
+function Owner($cmd) { [pscustomobject]@{ CommandLine = $cmd } }
+$kioskCmd = Owner '"C:\Python312\pythonw.exe" -m app --no-reload'
+$staffCmd = Owner '"C:\Python312\pythonw.exe" -m app.admin'
+$otherCmd = Owner '"C:\Other\node.exe" server.js -m app'
+$k = $script:Services[0]; $s = $script:Services[1]
+@{
+  kiosk = @((Test-IsOurServer $kioskCmd $k), (Test-IsOurServer $kioskCmd $s))
   staff = @((Test-IsOurServer $staffCmd $k), (Test-IsOurServer $staffCmd $s))
-  launcher_is_kiosk = (Test-IsOurServer $proxyCmd $k)
-  caddy = @((Test-IsOurServer $caddyCmd $p), (Test-IsOurServer $caddyCmd $k))
-  project_caddy = @(Get-ProjectCaddy | ForEach-Object {{ $_.ProcessId }})
-  launchers = @(Get-ProxyLaunchers | ForEach-Object {{ $_.ProcessId }})
-}} | ConvertTo-Json -Compress""",
+  other = @((Test-IsOurServer $otherCmd $k), (Test-IsOurServer $otherCmd $s))
+} | ConvertTo-Json -Compress""",
     )
-    assert result["kiosk"] == [True, False, False]
-    assert result["staff"] == [False, True]
-    assert result["launcher_is_kiosk"] is False
-    assert result["caddy"] == [True, False]
-    assert result["project_caddy"] == [20]  # never another project's Caddy
-    assert sorted(result["launchers"]) == [10, 11]  # never another project's launcher
+    assert result == {"kiosk": [True, False], "staff": [False, True], "other": [False, False]}
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
-def test_killed_launcher_never_leaves_an_orphan(tmp_path: Path) -> None:
-    """The launcher ties Caddy to itself: kill -9 the launcher and the child goes too."""
-    pid_file = tmp_path / "child.pid"
-    launcher = tmp_path / "launcher.py"
-    launcher.write_text(
-        f"""
-import subprocess, sys, time
-from pathlib import Path
-from app.proxy import bind_child_lifetime
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-assert bind_child_lifetime(child) is not None
-Path({str(pid_file)!r}).write_text(str(child.pid))
-time.sleep(60)
-""",
-        encoding="utf-8",
+HTTPS_ENV = (
+    "KIOSK_HTTPS_ENABLED=true\nKIOSK_HTTPS_HOSTNAME={host}\nKIOSK_HTTPS_BIND_HOST=127.0.0.1\n"
+    "KIOSK_PORT={port}\n"
+)
+SCRIPT_CHECKS = """$c = Read-KioskConfig
+$h = Test-HttpsHealth $c
+@{ ok = $h.Ok; detail = $h.Detail; plain_refused = (Test-PlainHttpRefused $c);
+   kiosk = (Test-KioskHealth $c) } | ConvertTo-Json -Compress"""
+
+
+def test_script_https_check_never_accepts_an_untrusted_certificate(tmp_path: Path) -> None:
+    """A REAL HTTPS kiosk with a test certificate this laptop does not trust: the
+    scripts' health check (curl.exe + Windows trust store) must report it, not skip it."""
+    ca = make_ca(tmp_path / "ca")
+    cert, key = make_server_cert(tmp_path / "server", ca)
+    settings = make_settings(
+        https_enabled=True,
+        https_hostname=HOSTNAME,
+        https_bind_host="10.150.34.72",
+        tls_cert_file=cert,
+        tls_key_file=key,
+        frontend_dist=tmp_path / "none",
     )
-    parent = subprocess.Popen(  # noqa: S603
-        [sys.executable, str(launcher)], cwd=PROJECT_ROOT / "backend"
-    )
-    try:
-        for _ in range(100):
-            if pid_file.exists() and pid_file.read_text():
-                break
-            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.1)"], check=True)  # noqa: S603
-        child_pid = int(pid_file.read_text())
-        parent.kill()  # TerminateProcess: no Python cleanup runs, like Stop-Process -Force
-        parent.wait(10)
-        alive = run_ps(
-            f"if (Get-Process -Id {child_pid} -ErrorAction SilentlyContinue) {{ Start-Sleep 2 }}\n"
-            f"[bool](Get-Process -Id {child_pid} -ErrorAction SilentlyContinue)",
-            tmp_path,
-        )
-        assert alive.strip() == "False"
-    finally:
-        if parent.poll() is None:
-            parent.kill()
+    with running_kiosk(settings) as port:
+        result = _probe(tmp_path, HTTPS_ENV.format(host=HOSTNAME, port=port), SCRIPT_CHECKS)
+    assert result["ok"] is False
+    assert result["kiosk"] is False
+    assert "trusted" in str(result["detail"]) or "handshake" in str(result["detail"])
+    assert result["plain_refused"] is True  # the HTTPS listener gave plain HTTP no answer
+
+
+def test_script_detects_plain_http_listener(tmp_path: Path) -> None:
+    """If an old plain-HTTP kiosk were still running on the port, the check reports it."""
+    settings = make_settings(frontend_dist=tmp_path / "none")
+    with running_kiosk(settings) as port:
+        result = _probe(tmp_path, HTTPS_ENV.format(host=HOSTNAME, port=port), SCRIPT_CHECKS)
+    assert result["plain_refused"] is False
+    assert result["ok"] is False

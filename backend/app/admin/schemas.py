@@ -34,6 +34,16 @@ class SessionOut(_Out):
     expires_in_seconds: int | None = None
 
 
+class AuthOptionsOut(_Out):
+    """Which sign-in the server offers: "none" | "development" | "entra"."""
+
+    mode: str
+
+
+class LogoutOut(_Out):
+    sign_out_url: str | None = None  # Microsoft's sign-out page (Entra only)
+
+
 class DevLoginIn(_Out):
     identity: str = Field(max_length=32)
 
@@ -225,6 +235,9 @@ ACTIVITY_LABELS: dict[str, str] = {
     "rolled_back": "Rolled back to an earlier version",
     "stage_refused": "An upload was refused",
     "access_denied": "An action was refused (role)",
+    "sign_in": "Signed in with Microsoft",
+    "sign_out": "Signed out",
+    "sign_in_denied": "A Microsoft sign-in was refused",
     "recovered": "Cleaned up an interrupted operation",
 }
 

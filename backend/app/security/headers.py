@@ -34,14 +34,21 @@ BASE_HEADERS: dict[str, str] = {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
 }
 
+# Secure LAN mode only (the server itself speaks HTTPS): browsers then refuse a plain-HTTP
+# version of the approved hostname for a year. Not includeSubDomains, not preload.
+HSTS = "max-age=31536000"
+
 # Swagger UI loads assets from a CDN, so its CSP is relaxed in development only.
 _DEV_DOCS_PATHS = ("/api/docs", "/api/openapi.json")
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app: ASGIApp, *, relax_csp_for_docs: bool = False) -> None:
+    def __init__(
+        self, app: ASGIApp, *, relax_csp_for_docs: bool = False, hsts: bool = False
+    ) -> None:
         super().__init__(app)
         self._relax_csp_for_docs = relax_csp_for_docs
+        self._hsts = hsts
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
@@ -52,6 +59,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
         if not (self._relax_csp_for_docs and path.startswith(_DEV_DOCS_PATHS)):
             response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+
+        if self._hsts:
+            response.headers["Strict-Transport-Security"] = HSTS
 
         # API responses may carry student data in later phases: never cache them
         # in the browser, on disk, or in any intermediary.

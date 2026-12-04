@@ -138,10 +138,25 @@ The normal export uses a blank first row, headers in row 2 and student records b
 
 1. Keep both applications running.
 2. On the **laptop**, go to <http://127.0.0.1:8100>.
-3. Sign in (development test login is only for synthetic data).
-4. **Upload** the workbook and inspect **Validation Results**.
-5. Admin: open **Publish Schedule** and publish the **validated** draft with a reason.
+3. Sign in: **Sign in with Microsoft** when Entra sign-in is configured (below); otherwise the development test login, which is only for synthetic data.
+4. **Upload** the workbook and inspect **Validation Results** (Operator or Admin).
+5. Admin: open **Publish Schedule** and publish the **validated** draft with a reason. Operators cannot publish or roll back; the server refuses it whatever the screen shows.
 6. On the student kiosk, perform a **new lookup** to confirm the change.
+
+#### Microsoft Entra ID sign-in (staff)
+
+Staff sign in with their Ontario Tech Microsoft account. The Staff Portal (still only on `http://127.0.0.1:8100` / `localhost:8100`) runs the sign-in on the server: the browser never receives a Microsoft token, only an HttpOnly session cookie. Only people IT has assigned the **Admin** or **Operator** app role can sign in; sessions keep the 30-minute idle and 8-hour limits, CSRF protection and logout (which also signs the browser out of Microsoft). Microsoft Graph is not used.
+
+It needs an app registration from Ontario Tech IT; **no tenant or client IDs are included in this project**. Once IT provides them:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pip install -e ".[entra]"
+# backend/.env: KIOSK_ADMIN_AUTH=entra and the KIOSK_ENTRA_* values (see backend/.env.example)
+.\.venv\Scripts\python.exe -m app.admin.entra check   # must print OK
+```
+
+If anything is missing or unusable (wrong IDs, expired or mismatched certificate, libraries not installed), the Staff Portal **does not start**; `Check-Status.cmd` shows why. The full design, IT requirements and the remaining real-sign-in test plan are in [docs/authentication.md](docs/authentication.md#13-what-remains-for-a-real-microsoft-sign-in-test).
 
 **Important:** Publishing a complete replacement workbook can remove records from the active schedule. Check the report and record counts before publishing. If a file is rejected, fix the source and upload again.
 
@@ -205,15 +220,21 @@ To switch back, set `KIOSK_LAN_ENABLED=false`, restart the kiosk and remove any 
 
 **Before real student data:** institutionally approved HTTPS, device/network controls, privacy review and real Microsoft Entra staff authentication are required.
 
-### Secure LAN mode (HTTPS through Caddy)
+### Secure LAN mode (HTTPS)
 
-The HTTPS alternative to the plain-HTTP mode above. **Caddy** becomes the only network-facing service (`https://<approved hostname>/` on TCP 443). The student kiosk stays on `127.0.0.1:8000` and the Staff Portal on `127.0.0.1:8100`. Data, publishing and Excel imports are unchanged and stay on the laptop.
+The HTTPS alternative to the plain-HTTP mode above. The student kiosk **serves HTTPS itself** (uvicorn's built-in TLS), so no extra web server is installed. It listens on exactly one private IP (`KIOSK_HTTPS_BIND_HOST`) on port 8000, and iPads open `https://<approved hostname>:8000/`. There is **no** plain-HTTP listener in this mode. The Staff Portal stays on `http://127.0.0.1:8100` (laptop only). Data, publishing and Excel imports are unchanged and stay on the laptop.
 
-- **Needs Ontario Tech IT first:** an approved hostname and DNS record, a fixed IP for the laptop, a certificate for that hostname that the iPads trust (PEM certificate chain plus unencrypted key), Caddy v2.8+, and a firewall rule for TCP 443 only.
-- **Off by default.** `KIOSK_HTTPS_ENABLED=true` refuses to start unless hostname, bind IP, certificate and key are all set, **and** `KIOSK_LAN_ENABLED=false`.
-- **Certificate check:** `.\.venv\Scripts\python.exe -m app.tls check` (needs `pip install -e ".[https]"`). Caddy is never started with an expired, mismatched or wrong-name certificate.
-- **Scripts:** Start, Stop and Check-Status handle Caddy automatically. Stop also ends a leftover Caddy after HTTPS has been turned off.
-- **Full guide:** setup, testing with synthetic records, troubleshooting and moving to another laptop are in [docs/lan-mode.md](docs/lan-mode.md#secure-lan-mode-https-through-caddy).
+- **Needs Ontario Tech IT first:** an approved hostname and DNS record, a fixed IP for the laptop, a certificate for that hostname that the iPads trust (PEM certificate chain plus unencrypted key, stored **outside** this project), and a firewall rule for TCP 8000 to that IP only.
+- **Off by default, fails closed:** `KIOSK_HTTPS_ENABLED=true` refuses to start unless hostname, bind IP, certificate and key are all valid and `KIOSK_LAN_ENABLED=false`.
+  - The kiosk checks the certificate before starting: key matches, not expired, hostname covered, server certificate.
+  - In this mode it answers **only** the approved hostname, and auto-reload and `/api/docs` are off.
+- **Setup:**
+  1. `.\.venv\Scripts\python.exe -m pip install -e ".[https]"`
+  2. Set the five `KIOSK_HTTPS_*`/`KIOSK_TLS_*` values in `backend\.env` (see `.env.example`).
+  3. `.\.venv\Scripts\python.exe -m app.tls check` must say `OK`.
+  4. Run `Start-TestCentre.cmd`, then `Check-Status.cmd`.
+- **Automated test, no IT needed:** `.\.venv\Scripts\python.exe -m pytest tests\test_https_mode.py -v` runs the real kiosk over HTTPS with throwaway test certificates and synthetic data.
+- **Full guide:** setup, testing on the laptop and both iPads, troubleshooting and moving to another laptop are in [docs/lan-mode.md](docs/lan-mode.md#secure-lan-mode-https).
 
 ---
 
@@ -270,13 +291,15 @@ Test-NetConnection 10.150.34.72 -Port 8000
 | Port 8000 or 8100 already in use | Check for an already-running copy; stop the existing process before launching another. |
 | Student dashboard won't open | Check student process, correct local/LAN URL and current Wi-Fi IP. |
 | Staff Portal won't open | Check staff process; open **127.0.0.1:8100 on the laptop**. |
-| “Staff sign-in not configured” | Synthetic testing only: `KIOSK_ENV=development` and `KIOSK_ADMIN_AUTH=development` in `.env`, then restart staff app. |
+| “Staff sign-in not configured” | Production: configure Microsoft sign-in (`KIOSK_ADMIN_AUTH=entra`, see above). Synthetic testing only: `KIOSK_ENV=development` and `KIOSK_ADMIN_AUTH=development` in `.env`. Then restart the staff app. |
+| Staff Portal does not start with `KIOSK_ADMIN_AUTH=entra` | Run `backend\.venv\Scripts\python.exe -m app.admin.entra check` in `backend` and fix each PROBLEM (it never shows secrets). |
+| “Sign-in did not complete” | The account may not have the Admin/Operator role, sign-in was cancelled, or the laptop clock is wrong. The refusal appears in the Staff Portal's recent activity; its reason code (e.g. `no_role`) is in `logs/staff.log` and the audit log. Contact IT about role assignment. |
 | Excel file not detected | Confirm Staff Portal/importer is running, file is `.xlsx`, folder date is correct and import activity shows the file. |
 | Excel uploaded but new record missing | For portal uploads, Admin must publish. Check active version, new lookup and `KIOSK_SCHEDULE_PATH` override. |
 | Dated import rejected | Review validation/import activity for conflicts, bad headers or wrong exam date. |
 | Future schedule doesn't activate | Ensure staff importer is still running and the laptop date/time is correct. |
 | iPad cannot connect | Check laptop LAN URL first, permitted inbound firewall access, current IP and campus client isolation. |
-| HTTPS mode: proxy not started / iPad certificate warning | Run `python -m app.tls check` and `Check-Status.cmd`; see the HTTPS troubleshooting table in [docs/lan-mode.md](docs/lan-mode.md#5-troubleshooting-https). Never tap through a certificate warning. |
+| HTTPS mode: kiosk not started / iPad certificate warning | Run `python -m app.tls check` and `Check-Status.cmd`; see the HTTPS troubleshooting table in [docs/lan-mode.md](docs/lan-mode.md#5-troubleshooting-https). Never tap through a certificate warning. |
 | New schedule isn't visible | Check publishing succeeded, wait for kiosk polling, perform a fresh lookup. |
 | App stops when laptop sleeps | Keep machine awake during operation; automatic startup does **not** make sleeping processes serve requests. |
 

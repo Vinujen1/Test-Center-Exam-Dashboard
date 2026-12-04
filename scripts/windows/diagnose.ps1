@@ -6,15 +6,15 @@
     Answers: Are the kiosk and staff portal running? Is the folder importer running? Which
     schedule (version, exam date) is live? When did the last import succeed or fail? Do both
     services use the same data folder? Are the web builds present? Is the LAN IP still
-    assigned? Are the startup tasks installed? In secure LAN mode: is Caddy the only
-    network-facing service, is the certificate usable, does HTTPS answer with a certificate
-    this laptop trusts, and is direct HTTP unreachable from the network?
+    assigned? Are the startup tasks installed? In secure LAN mode: does the kiosk listen
+    only on the configured address, is the certificate usable, does HTTPS answer with a
+    certificate this laptop trusts, and is plain HTTP refused?
 
     It only READS: backend\.env (non-secret KIOSK_* names), logs\*-status.json, logs\*.log,
     data\publish\active.json, data\publish\import-ledger.json, listening ports, Task
     Scheduler and network settings, the TLS certificate (public part only, via
-    python -m app.tls check), and calls /api/health (HTTPS: with full certificate checks). It never changes schedules,
-    restarts services, opens firewall ports or changes Windows settings. It prints no
+    python -m app.tls check), and calls /api/health (HTTPS: with full certificate checks).
+    It never changes schedules, restarts services, opens firewall ports or changes Windows settings. It prints no
     student data (those files contain none).
 #>
 [CmdletBinding()]
@@ -51,7 +51,6 @@ $ExitCodes = @{
     3 = 'its port was already in use (already running, or another program)'
     4 = 'the configured LAN IP is not assigned to this laptop'
     5 = 'HTTPS certificate configuration is not usable: run python -m app.tls check'
-    6 = 'caddy.exe was not found (KIOSK_CADDY_EXE or PATH)'
     267009 = 'is running'
     267011 = 'has not run yet'
 }
@@ -81,14 +80,28 @@ Write-Host "Configuration" -ForegroundColor Cyan
 if (-not $config.EnvFileFound) { Report WARN "backend\.env not found: defaults in use." }
 Report INFO "Mode: KIOSK_ENV=$($config.Env), staff sign-in=$($config.AdminAuth), automatic dated publishing=$($config.AutoDated)"
 if ($config.AdminAuth -eq 'development') { Report WARN "Development sign-in is ON: testing only, not approved for real student data." }
+if ($config.AdminAuth -eq 'none') { Report WARN "Staff sign-in is not configured: the Staff Portal refuses every request (docs/authentication.md)." }
+if ($config.AdminAuth -eq 'entra') {
+    # Read-only: settings and credential file only. Never prints the secret or key.
+    if (Test-Path -LiteralPath $script:VenvPython) {
+        Push-Location $script:BackendDir
+        try { $entraOut = @(& $script:VenvPython -m app.admin.entra check 2>&1 | ForEach-Object { "$_" }) } finally { Pop-Location }
+        if ($LASTEXITCODE -eq 0) {
+            Report OK "Microsoft Entra ID sign-in is configured (settings and credential usable)."
+        } else {
+            Report FAIL "Microsoft Entra ID sign-in is NOT usable: the Staff Portal will not start. Details:"
+        }
+        foreach ($line in $entraOut) { Write-Host "         $line" }
+    } else {
+        Report WARN "Microsoft Entra ID sign-in is selected, but the Python environment was not found to check it."
+    }
+}
 if ($config.HttpsEnabled) {
-    Report INFO "Secure LAN mode (HTTPS) is ON: https://$($config.HttpsHostname)/ via Caddy; the kiosk itself stays on 127.0.0.1."
+    Report INFO "Secure LAN mode (HTTPS) is ON: the kiosk serves https://$($config.HttpsHostname):$($config.KioskPort)/ only."
     if ($config.LanEnabled) { Report FAIL "KIOSK_LAN_ENABLED and KIOSK_HTTPS_ENABLED are both true: the services refuse to start. Set KIOSK_LAN_ENABLED=false." }
-} elseif (@(Get-ProjectCaddy).Count -gt 0) {
-    Report WARN "HTTPS mode is OFF but this project's Caddy is still running. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
 }
 if ($config.ScheduleOverride) { Report FAIL "KIOSK_SCHEDULE_PATH is set: the kiosk would ignore publications. Remove it from backend\.env." }
-foreach ($svc in 'kiosk', 'staff', 'proxy') {
+foreach ($svc in 'kiosk', 'staff') {
     $err = Join-Path $script:ProjectRoot "logs\$svc-startup-error.log"
     if (Test-Path -LiteralPath $err) {
         Report FAIL "$svc could not start because of its configuration:"
@@ -107,9 +120,6 @@ $checks = @(
     @{ Svc = $script:Services[0]; Host = $config.KioskBindHost; Port = $config.KioskPort; Status = $kioskStatus },
     @{ Svc = $script:Services[1]; Host = '127.0.0.1';           Port = $config.AdminPort; Status = $staffStatus }
 )
-if ($config.HttpsEnabled) {
-    $checks += @{ Svc = $script:ProxyService; Host = $config.HttpsBindHost; Port = $config.HttpsPort; Status = (Read-Json (Join-Path $config.LogDir 'proxy-status.json')) }
-}
 foreach ($c in $checks) {
     $svc = $c.Svc
     Write-Host $svc.Name -ForegroundColor Cyan
@@ -117,8 +127,6 @@ foreach ($c in $checks) {
     $ours = @($owners | Where-Object { Test-IsOurServer $_ $svc })
     if ($ours.Count -eq 0 -and $owners.Count -gt 0) {
         Report FAIL "Port $($c.Port) is used by another program (process $($owners[0].ProcessId)), not the $($svc.Name)."
-    } elseif ($ours.Count -eq 0 -and $svc.Key -eq 'proxy' -and @(Get-ProxyLaunchers).Count -gt 0) {
-        Report FAIL "Launcher running but Caddy is not listening yet (waiting for the network, or failing): see logs\proxy.log and logs\caddy-console.log."
     } elseif ($ours.Count -eq 0) {
         Report FAIL "Not running (nothing is listening on port $($c.Port))."
     } else {
@@ -130,17 +138,18 @@ foreach ($c in $checks) {
         if ($svc.Key -eq 'kiosk' -and @($ours | Where-Object { $_.Address -in @('0.0.0.0', '::') }).Count -gt 0) {
             Report FAIL "Kiosk is listening on ALL addresses. It must use only KIOSK_LAN_HOST or 127.0.0.1."
         }
-        if ($svc.Key -eq 'kiosk' -and $config.HttpsEnabled -and @($ours | Where-Object { $_.Address -ne '127.0.0.1' }).Count -gt 0) {
-            Report FAIL "HTTPS mode, but the kiosk accepts plain HTTP on a network address. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
-        }
-        if ($svc.Key -eq 'proxy' -and @($ours | Where-Object { $_.Address -ne $config.HttpsBindHost }).Count -gt 0) {
-            Report FAIL "Caddy is listening on an address other than KIOSK_HTTPS_BIND_HOST ($($config.HttpsBindHost)). Restart the services."
+        if ($svc.Key -eq 'kiosk' -and $config.HttpsEnabled -and @($ours | Where-Object { $_.Address -ne $config.HttpsBindHost }).Count -gt 0) {
+            Report FAIL "HTTPS mode, but the kiosk listens on $addresses instead of KIOSK_HTTPS_BIND_HOST ($($config.HttpsBindHost)): it is running with old settings. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
         }
     }
-    if ($svc.Key -eq 'proxy') {
+    if ($svc.Key -eq 'kiosk' -and $config.HttpsEnabled) {
         $https = Test-HttpsHealth $config
-        if ($https.Ok) { Report OK "Answering with a certificate this laptop trusts: $($https.Detail)" }
+        if ($https.Ok) { Report OK "Answering over HTTPS with a certificate this laptop trusts: $($https.Detail)" }
         elseif ($ours.Count -gt 0) { Report FAIL "Not answering over HTTPS: $($https.Detail)" }
+        if ($ours.Count -gt 0) {
+            if (Test-PlainHttpRefused $config) { Report OK "Plain HTTP on port $($c.Port) gets no answer (HTTPS only)." }
+            else { Report FAIL "Plain HTTP on port $($c.Port) is answered: the kiosk is NOT in HTTPS mode. Restart the services." }
+        }
     } elseif (Test-Health $c.Host $c.Port) {
         Report OK "Answering: http://$($c.Host):$($c.Port)/api/health"
     } elseif ($ours.Count -gt 0) {
@@ -158,9 +167,10 @@ foreach ($c in $checks) {
         } elseif ($updated -and ((Get-Date) - $updated).TotalSeconds -gt 90) {
             Report WARN "Status last updated $(Age $updated): the service may have stopped or crashed."
         }
-        if ($svc.Key -eq 'proxy') {
-            if ($st.cert_not_after) { Report INFO "Certificate valid until $($st.cert_not_after) (SHA-256 $($st.cert_sha256))" }
-        } elseif ($svc.Key -eq 'kiosk') {
+        if ($svc.Key -eq 'kiosk') {
+            if ($config.HttpsEnabled -and $st.state -eq 'running' -and -not ($st.PSObject.Properties.Name -contains 'https_enabled' -and $st.https_enabled)) {
+                Report FAIL "The running kiosk was started WITHOUT HTTPS mode. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
+            }
             if ($st.frontend_build_found) { Report OK "Student web pages found." } else { Report FAIL "Student web pages missing ($($st.frontend_dist)): run 'npm run build' in frontend\." }
             if ($st.schedule_override) { Report FAIL "Kiosk is using the KIOSK_SCHEDULE_PATH development override." }
         } else {
@@ -263,7 +273,7 @@ Write-Host "Network (iPads)" -ForegroundColor Cyan
 if ($config.HttpsEnabled) {
     $assigned = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $config.HttpsBindHost })
     if ($assigned.Count -gt 0) {
-        Report OK "KIOSK_HTTPS_BIND_HOST $($config.HttpsBindHost) is assigned to '$($assigned[0].InterfaceAlias)'. iPad address: https://$($config.HttpsHostname)/"
+        Report OK "KIOSK_HTTPS_BIND_HOST $($config.HttpsBindHost) is assigned to '$($assigned[0].InterfaceAlias)'. iPad address: https://$($config.HttpsHostname):$($config.KioskPort)/"
     } else {
         Report FAIL "KIOSK_HTTPS_BIND_HOST $($config.HttpsBindHost) is NOT assigned to this laptop. The laptop's IP changed or Wi-Fi is off: ask IT (the DNS name must point to the new address too)."
     }
@@ -281,14 +291,11 @@ if ($config.HttpsEnabled) {
         $tls | Where-Object { $_ -match '^(WARN|FAIL)' } | ForEach-Object { Write-Host "         $_" }
         if (@($tls | Where-Object { $_ -match '^WARN' }).Count -gt 0) { $script:Warns++ }
     }
-    $direct = @(Get-PortOwner $config.KioskPort | Where-Object { $_.Address -ne '127.0.0.1' })
-    if ($direct.Count -gt 0) { Report FAIL "Port $($config.KioskPort) is open on $(($direct.Address | Sort-Object -Unique) -join ', '): plain HTTP is reachable from the network." }
-    else { Report OK "Direct HTTP (port $($config.KioskPort)) is not reachable from the network: only 127.0.0.1." }
-    $old = @(Get-NetFirewallRule -DisplayName 'Exam Kiosk LAN test*' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' })
-    if ($old.Count -gt 0) { Report WARN "The old plain-HTTP firewall rule '$($old[0].DisplayName)' is still enabled. Ask IT to remove it." }
-    $rules = @(Get-NetFirewallRule -DisplayName 'Exam Kiosk HTTPS*' -ErrorAction SilentlyContinue)
-    if ($rules.Count -eq 0) { Report WARN "No 'Exam Kiosk HTTPS' firewall rule found: iPads may be blocked (IT installs it)." }
-    else { Report INFO "Firewall rule present: $($rules[0].DisplayName) (enabled: $($rules[0].Enabled))" }
+    $rules = @(Get-NetFirewallRule -DisplayName 'Exam Kiosk*' -ErrorAction SilentlyContinue)
+    if ($rules.Count -eq 0) { Report WARN "No 'Exam Kiosk' firewall rule found: iPads may be blocked on TCP $($config.KioskPort) (IT installs it)." }
+    else { foreach ($r in $rules) { Report INFO "Firewall rule present: $($r.DisplayName) (enabled: $($r.Enabled))" } }
+    $blocks = @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*python*' })
+    if ($blocks.Count -gt 0) { Report WARN "$($blocks.Count) inbound BLOCK rule(s) for Python exist; they override allow rules (ask IT)." }
 } elseif (-not $config.LanEnabled) {
     Report INFO "LAN mode is OFF: the kiosk is only reachable on this laptop (http://127.0.0.1:$($config.KioskPort)/)."
 } else {
@@ -310,7 +317,7 @@ Write-Host ""
 # ------------------------------------------------------------------ recent errors
 Write-Host "Recent errors in the logs" -ForegroundColor Cyan
 $found = $false
-foreach ($svc in 'kiosk', 'staff', 'proxy') {
+foreach ($svc in 'kiosk', 'staff') {
     $log = Join-Path $config.LogDir "$svc.log"
     if (Test-Path -LiteralPath $log) {
         $errors = @(Get-Content -LiteralPath $log -Tail 400 | Where-Object { $_ -match ' (ERROR|CRITICAL) ' } | Select-Object -Last 3)

@@ -1,8 +1,22 @@
-# Staff Authentication (Phase 7B plan)
+# Staff Authentication (Microsoft Entra ID)
 
-_Planning document. Created 2026-12-01. **Nothing in this file is implemented yet.**
-Microsoft sign-in stays disabled, and only synthetic data is used, until every item
+_Created 2026-12-01 as the Phase 7B plan. **Implemented 2026-12-03 (Phase 9)** behind
+`KIOSK_ADMIN_AUTH=entra`, and verified with offline tests only: no real Microsoft sign-in
+has been performed, because the Ontario Tech app registration does not exist yet (§13).
+Microsoft sign-in stays off by default, and only synthetic data is used, until every item
 marked **Pending IT** or **Pending privacy** below has been approved._
+
+## Quick reference (Phase 9)
+
+| | |
+|---|---|
+| Code | `backend/app/admin/entra.py` (provider, flow store, MSAL wrapper, signing keys, readiness check), `backend/app/admin/entra_tokens.py` (ID token validation, §5.1) |
+| Turn on | `KIOSK_ADMIN_AUTH=entra` + the `KIOSK_ENTRA_*` settings in §9, then restart the Staff Portal |
+| Check | `python -m app.admin.entra check` (read-only; also run by `Check-Status.cmd`) |
+| Fails closed | Missing/invalid settings, a non-GUID or multi-tenant ID, a non-loopback redirect, no or two credentials, a certificate inside the project, expired, mismatched or passphrase-protected, or `msal`/`PyJWT` not installed: the Staff Portal **does not start** (exit code 2). It never falls back to another sign-in. |
+| Roles | **Admin** (`ExamSchedule.Admin`: everything) and **Operator** (`ExamSchedule.Staff`: view, upload, validate, download; not publish or roll back). Entra role values are configurable (`KIOSK_ENTRA_ADMIN_ROLE` / `KIOSK_ENTRA_OPERATOR_ROLE`); a person with neither is refused. Enforced by the backend on every request. |
+| Tests | `tests/test_entra.py` (68), `tests/test_id_token_validation.py` (51, now against the app module), `tests/test_msal_behaviour.py` (18). Fully offline. |
+| Graph | Not used. The ID token alone gives identity and app roles; no access or refresh token is kept. |
 
 Related: [architecture.md](architecture.md) (trust boundaries),
 [security.md](security.md) (controls and gaps), [requirements.md](requirements.md) §8
@@ -32,7 +46,9 @@ Related: [architecture.md](architecture.md) (trust boundaries),
 | D8 | The student kiosk has no sign-in and no connection to Entra. | Decided |
 | D9 | Initial sign-in prompt: `prompt=select_account`, subject to IT security requirements. | Decided; **Pending IT** confirmation |
 | D10 | ~~No additional JWT library in Phase 7B.~~ Withdrawn: MSAL 1.39.0 does not validate the ID token at all (§5). | Withdrawn 2026-12-01 |
-| D10a | The app validates the ID token itself with **PyJWT** (signature against Microsoft's published keys + every claim check in §5.1), using Microsoft's OpenID metadata (§5.3). No custom cryptography. Specified by 51 offline tests (§5.5). | **Recommended**, pending review |
+| D10a | The app validates the ID token itself with **PyJWT** (signature against Microsoft's published keys + every claim check in §5.1), using Microsoft's OpenID metadata (§5.3). No custom cryptography. Specified by 51 offline tests (§5.5). | **Implemented** (`app/admin/entra_tokens.py`) |
+| D12 | "Operator" is the user-facing name of the existing `ExamSchedule.Staff` role (D1 kept): no permission or stored role changed. IT may name the Entra app roles differently; settings map them. | Decided 2026-12-03 |
+| D13 | Credential: certificate (one PEM file: unencrypted key + certificate, outside the project, folder ACL) preferred; client secret supported as a fallback. MSAL derives the SHA-256 thumbprint from the certificate (no SHA-1 setting). | Decided 2026-12-03; choice **Pending IT** |
 | D11 | **No staff session is created** until MSAL's flow checks, the D10a validation and the role check have all succeeded (§5.4). Every failure is handled identically. | Decided |
 
 ## 2. Why server-side sign-in
@@ -66,14 +82,15 @@ sequenceDiagram
 - Because the session cookie, not a bearer token, is the credential, the existing CSRF
   token and origin checks keep protecting every state-changing request.
 
-## 3. Endpoints (planned)
+## 3. Endpoints (implemented)
 
 | Endpoint | Purpose | Notes |
 |---|---|---|
-| `GET /api/v1/auth/login` | Start sign-in | Full-page navigation, not `fetch`. Canonicalises the host first (§8, risk R5). |
-| `GET /api/v1/auth/callback` | Finish sign-in | `response_mode=query` (a GET), so the existing origin check and SameSite rules need no exception. Errors show a generic message; details only in the server log, never tokens or codes. |
+| `GET /api/v1/auth/options` | Which sign-in to offer | Public; returns only `{"mode": "none" \| "development" \| "entra"}`. |
+| `GET /api/v1/auth/login` | Start sign-in | Full-page navigation, not `fetch`. Canonicalises the host first (§8, risk R5). Microsoft unreachable: back to `/sign-in/?error=unavailable`. |
+| `GET /api/v1/auth/callback` | Finish sign-in | `response_mode=query` (a GET), so the existing origin check and SameSite rules need no exception. Every failure: `/sign-in/?error=signin_failed` (fixed code), reason code in the audit log and server log, never tokens, codes or claims. A repeated query parameter is refused. The access log never records the query string. |
 | `GET /api/v1/auth/session` | Who am I; "Stay signed in" | **Implemented** (step 1): adds `idle_timeout_seconds`, `idle_expires_in_seconds`, `expires_in_seconds` (remaining whole seconds, not timestamps). |
-| `POST /api/v1/auth/logout` | Sign out | CSRF-protected. Deletes the server session and cookie, returns the Entra sign-out URL for a full-page navigation. |
+| `POST /api/v1/auth/logout` | Sign out | CSRF-protected. Deletes the server session and cookie. Entra: `200 {"sign_out_url": ...}` (Microsoft's tenant sign-out page, no token in it), which the portal opens only if it is `https://login.microsoftonline.com/.../oauth2/v2.0/logout`. Development: `204` (unchanged). |
 | `POST /api/v1/auth/dev-login` | Test identities | Unchanged: only exists with `KIOSK_ENV=development` + `KIOSK_ADMIN_AUTH=development`. |
 
 ## 4. Sessions
@@ -264,23 +281,28 @@ see risk R7.
 | R12 | **Trusting an unvalidated ID token** (MSAL 1.39.0 only decodes it). | D10a + D11: PyJWT validation of signature and claims before any session; specification tests. |
 | R13 | **Signing-key endpoint unreachable, or a key rotated within 30 s of a fetch.** | Fails closed (sign-in refused; a retry works); kiosk and existing sessions unaffected. |
 
-## 9. Configuration (planned settings; none exist yet)
+## 9. Configuration (implemented)
 
 | Setting | Purpose | Example / default | Secret? |
 |---|---|---|---|
-| `KIOSK_ADMIN_AUTH` | Adds the value `entra` | `none` (default, refuse all) | No |
-| `KIOSK_ENTRA_TENANT_ID` | Single-tenant authority | (from IT) | No |
-| `KIOSK_ENTRA_CLIENT_ID` | App registration | (from IT) | No |
-| `KIOSK_ENTRA_REDIRECT_URI` | Must exactly match the registration | `http://localhost:8100/api/v1/auth/callback` | No |
-| `KIOSK_ENTRA_CERT_PATH` | Private key + certificate file | Path **outside** the repository | **Yes**, file ACL-protected |
-| `KIOSK_ENTRA_CERT_THUMBPRINT` | Identifies the registered certificate | (from IT) | No |
-| `KIOSK_ENTRA_PROMPT` | Sign-in prompt | `select_account` | No |
+| `KIOSK_ADMIN_AUTH` | `none` \| `development` \| `entra` | `none` (default, refuse all) | No |
+| `KIOSK_ENTRA_TENANT_ID` | Single-tenant authority: a GUID (`common`, `organizations`, domains refused) | (from IT) | No |
+| `KIOSK_ENTRA_CLIENT_ID` | Application (client) ID: a GUID | (from IT) | No |
+| `KIOSK_ENTRA_REDIRECT_URI` | Must exactly match the registration; loopback, portal port, `/api/v1/auth/callback` | `http://localhost:8100/api/v1/auth/callback` | No |
+| `KIOSK_ENTRA_CERT_FILE` | One PEM: unencrypted private key + its certificate. Absolute path **outside** the project. | `C:/ProgramData/TestCentre/entra/staff-portal.pem` | **Yes**, file ACL-protected |
+| `KIOSK_ENTRA_CLIENT_SECRET` | Fallback credential (exactly one of the two) | (from IT) | **Yes**; never in Git; hidden from logs and `repr` |
+| `KIOSK_ENTRA_PROMPT` | `select_account` or `login` | `select_account` | No |
+| `KIOSK_ENTRA_ADMIN_ROLE` | Entra app-role value meaning Admin | `ExamSchedule.Admin` | No |
+| `KIOSK_ENTRA_OPERATOR_ROLE` | Entra app-role value meaning Operator | `ExamSchedule.Staff` | No |
+| `KIOSK_ENTRA_POST_LOGOUT_REDIRECT_URI` | Optional; must be registered; loopback, portal port | `http://localhost:8100/sign-in/` | No |
 | `KIOSK_STAFF_IDLE_MINUTES` | Idle timeout | `30` | No |
 | `KIOSK_STAFF_MAX_SESSION_HOURS` | Absolute lifetime | `8` | No |
 
-The server refuses to start with `entra` if any required setting is missing or the
-certificate cannot be read. No credential is ever stored in the repository, in `.env`
-committed to Git, in Excel, or in the browser.
+The planned `KIOSK_ENTRA_CERT_THUMBPRINT` was dropped: MSAL computes the SHA-256
+thumbprint from the certificate in the file. The server refuses to start with `entra` if
+any required setting is missing or the credential cannot be used (`check_entra_ready`).
+No credential is ever stored in the repository, in `.env` committed to Git, in Excel, or
+in the browser. Install the libraries with `pip install -e ".[entra]"` in `backend/`.
 
 ## 10. Requirements from Ontario Tech IT (all **Pending IT** unless noted)
 
@@ -314,14 +336,18 @@ committed to Git, in Excel, or in the browser.
 3a. ✅ **Done 2026-12-01. Validation design**: MSAL/app responsibility split (§5.1),
    PyJWT recommended and pinned (§5.2), metadata and keys (§5.3), callback order
    (§5.4), 51 offline specification tests (§5.5).
-4. **`EntraProvider`** behind `KIOSK_ADMIN_AUTH=entra`: settings validation, metadata +
-   `PyJWKClient`, login, callback (§5.4), logout; move `reference_validate` into
-   `app/admin` and point the specification tests at it; MSAL behind a small protocol so
-   tests use a fake and never reach the network; tests that no failure creates a session.
-5. **Audit events**: `sign_in`, `sign_in_denied`, `sign_out`, `session_expired`.
-6. **Portal sign-in page**: "Sign in with Microsoft"; dev sign-in only in development.
-7. **Verification**: all checks with the development provider; real Entra sign-in only
-   against an IT-approved **test** registration, with synthetic data.
+4. ✅ **Done 2026-12-03 (Phase 9). `EntraProvider`** behind `KIOSK_ADMIN_AUTH=entra`:
+   settings validation, metadata + `PyJWKClient`, login, callback (§5.4), logout;
+   `reference_validate` moved to `app/admin/entra_tokens.py` and the 51 specification
+   tests run against it unchanged; MSAL behind the `OidcClient` protocol; 68 provider
+   tests including "no failure creates a session" for every failure path.
+5. ✅ **Done (partly)**: audit events `sign_in`, `sign_in_denied` (reason code only),
+   `sign_out`. `session_expired` is not recorded (expiry is detected lazily; not needed
+   for the gate).
+6. ✅ **Done. Portal sign-in page**: shows what the server offers (`/auth/options`):
+   "Sign in with Microsoft", dev identities only in development, or "not configured".
+7. **Verification**: offline checks done (below). Real Entra sign-in only against an
+   IT-approved **test** registration, with synthetic data (§13).
 8. **Hand-over**: IT runbook (registration values, certificate rotation, settings).
 
 Gate: steps 4–7 against Entra require the IT items above. Real student data requires
@@ -342,3 +368,30 @@ the privacy approval. The workbook-download restriction requires the manager dec
   <https://github.com/AzureAD/microsoft-authentication-library-for-python/issues/147>
 - OpenID Connect Core 1.0, §3.1.3.7 ID Token Validation:
   <https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation>
+
+
+## 13. What remains for a real Microsoft sign-in test
+
+Everything below needs Ontario Tech IT (or an IT-approved test tenant). None of it can be
+done or verified offline, and no tenant ID, client ID or credential has been invented.
+
+1. **Test app registration** (single tenant, Web platform) with redirect URI
+   `http://localhost:8100/api/v1/auth/callback` (confirm `localhost` vs `127.0.0.1`,
+   risk R5), delegated `openid profile` only, ID tokens from v2.0 with `roles` emitted,
+   no claims mapping, "Assignment required = Yes".
+2. **App roles** created with the values in `KIOSK_ENTRA_ADMIN_ROLE` /
+   `KIOSK_ENTRA_OPERATOR_ROLE`, and two **test accounts** assigned (one Admin, one
+   Operator) plus one account with **no** assignment (must be refused).
+3. **Credential**: a certificate PEM (key + certificate) placed outside the project with
+   folder permissions limited to the staff service account; or a short-lived secret.
+4. `pip install -e ".[entra]"` in `backend/` on the laptop, settings in `backend/.env`,
+   then `python -m app.admin.entra check` must print `OK`.
+5. **Network**: outbound HTTPS to `login.microsoftonline.com` (metadata, signing keys,
+   token endpoint); confirm whether TLS inspection is in place (§10).
+6. **Manual checks, synthetic data only**: Admin can publish; Operator cannot publish or
+   roll back (403); unassigned account sees "Sign-in did not complete" and an
+   `sign_in_denied` / `no_role` audit entry; cancelling at Microsoft is refused;
+   idle timeout and 8-hour limit; logout reaches Microsoft's sign-out page;
+   `logs/staff.log` contains no `code=` values and no tokens; MFA / Conditional Access
+   behave as IT intends.
+7. Only after privacy approval: real student data.

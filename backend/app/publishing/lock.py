@@ -19,6 +19,7 @@ from pathlib import Path
 from types import TracebackType
 
 from app.publishing.errors import PublicationBusyError
+from app.publishing.fsutil import annotate_failure, unlink_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -45,16 +46,26 @@ class PublicationLock:
     def _acquire_file(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self._timeout
+        denied = 0
         while True:
             try:
                 fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 if self._is_stale():
                     logger.warning("Removing abandoned publication lock")
-                    self._path.unlink(missing_ok=True)
+                    unlink_with_retry(self._path)
                     continue
                 if time.monotonic() >= deadline:
                     raise PublicationBusyError("another publication is in progress") from None
+                time.sleep(0.05)
+                continue
+            except PermissionError as exc:
+                # Windows: the lock path is briefly open elsewhere. Wait as for a busy lock,
+                # within the same timeout; then report the real error, annotated.
+                denied += 1
+                if time.monotonic() >= deadline:
+                    annotate_failure(exc, "create_lock", self._path, attempts=denied)
+                    raise
                 time.sleep(0.05)
                 continue
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -77,7 +88,13 @@ class PublicationLock:
     ) -> None:
         try:
             if self._held:
-                self._path.unlink(missing_ok=True)
                 self._held = False
+                try:
+                    unlink_with_retry(self._path)
+                except PermissionError:
+                    # The publication itself has already committed (or failed) by now:
+                    # never turn its outcome into a lock error. The file goes stale and
+                    # is taken over after `stale_after`.
+                    logger.error("Publication lock could not be removed (publication-lock)")
         finally:
             _THREAD_LOCK.release()

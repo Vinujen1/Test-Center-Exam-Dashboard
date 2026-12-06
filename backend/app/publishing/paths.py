@@ -89,6 +89,18 @@ class PublishPaths:
         return self.publish / "import-ledger.json"
 
     @property
+    def import_history(self) -> Path:
+        """Append-only: every incoming-folder outcome, never overwritten (the ledger above
+        keeps only the LATEST outcome per file, to know what was already handled)."""
+        return self.publish / "import-history.jsonl"
+
+    @property
+    def received(self) -> Path:
+        """received/<sha256>.xlsx: dated workbooks whose records are in a day's schedule,
+        kept so a later REPLACEMENT of the same file can be compared with it."""
+        return self.publish / "received"
+
+    @property
     def import_lock(self) -> Path:
         return self.publish / ".import.lock"
 

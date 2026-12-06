@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import shutil
 from collections import Counter
@@ -49,6 +48,7 @@ from app.publishing.fsutil import (
     append_json_line,
     atomic_write_model,
     read_model,
+    rename_dir_with_retry,
     sha256_bytes,
     write_new_file,
 )
@@ -207,7 +207,10 @@ class PublishingService:
         staging.mkdir(parents=True)
         for name, data in files.items():
             write_new_file(staging / name, data)
-        os.rename(staging, final)  # atomic on the same volume; fails if final exists
+        # Atomic on the same volume; fails if final exists. On Windows the rename is refused
+        # while ANY file inside is open (antivirus / indexer scanning the new workbook):
+        # that brief state is waited out, boundedly (incident 2026-12-05).
+        rename_dir_with_retry(staging, final)
 
     # ------------------------------------------------------------------ reading
     def get_draft(self, draft_id: str) -> DraftRecord:

@@ -75,6 +75,11 @@ What happens to each workbook in a dated folder (staff app or `watch` running):
    | Same course, different time or room | **Conflict** |
    | Different course, overlapping time | **Conflict** |
    | Anything else | Added |
+   | *Replaced file only* (same folder + name, new contents): a record the earlier version put in the schedule is missing | **Conflict** (`removed_record`) |
+
+   "That day's current schedule" for **today** is what students see right now, including a
+   schedule an Admin published by hand today (its students are kept, never replaced); for
+   a future day it is the schedule stored for that day.
 
    **Any conflict rejects the whole file**; the schedule stays exactly as it was. Records
    are never overwritten or removed by this workflow: to correct or remove one, use the
@@ -86,10 +91,21 @@ What happens to each workbook in a dated folder (staff app or `watch` running):
    **Future date:** stored and made live when that day begins. **Past date:** refused.
 
 The kiosk serves a dated schedule **only on its date** (local time of the Test Centre
-computer). At midnight it stops serving it by itself, showing "not available, please see
-Test Centre staff", even if the staff app is not running. The next day's stored schedule
-is made live by the staff app (or `python -m app.publishing watch`) within seconds of the
-day starting, so one of them must be running for unattended operation.
+computer). At midnight it switches **by itself**: if a schedule was stored for the new
+day (`publish/dated/YYYY-MM-DD.json`) it serves that one within one poll, even if the
+staff app is not running; otherwise it shows "not available, please see Test Centre
+staff". The staff app (or `python -m app.publishing watch`) then records the switch in
+`active.json` and the audit log. Kiosk and staff app use the same rule
+(`todays_choice` in `app/publishing/autoimport.py`), so they cannot disagree.
+
+Import records: `publish/import-ledger.json` holds each file's **latest** outcome (it is
+how an unchanged file is recognised). `publish/import-history.jsonl` is **append-only**
+and keeps **every** outcome, including each version of a replaced file. Dated workbooks
+whose records went into a schedule are kept in `publish/received/<sha256>.xlsx`, so that a
+later replacement of the same file can be compared with them. A file replaced before this
+was recorded can only add records. None of these files ever contain student numbers
+(file names, hashes, counts and codes only), except the kept workbooks themselves, which
+are protected like `drafts/` and `versions/`.
 
 Who wins on the same day: the most recent action. An Admin publication or rollback made
 today is never undone by the day roll-over; a later automatic import for today goes live
@@ -149,6 +165,7 @@ rooms: Test Center x3 and SHA 356 on the map, SAS and U Class not on the map (st
 | Incomplete records (missing course/time/room) | Kept and reported; never a reason to reject |
 | Two publishes at once | Serialised by a lock file; the second waits (up to 10 s) |
 | Crash during publish | Either the old or the new version is active; run `recover` to remove leftovers |
+| Another program (antivirus, Search indexer, backup) briefly has a publication file open | Each file step (version/draft folder rename, `active.json` swap, reads, audit/ledger appends, lock files) is retried for up to ~5 s; a success after retries is logged at INFO as `File <operation> on <category> succeeded after N retry(ies)`. If it persists, nothing goes live, the staff log names the step (`Dated import failed: PermissionError during rename_dir on versions/staging (winerror 5, 60 attempt(s))`; categories only, never file names), and the importer tries the file again after 5 minutes. A `.staging-*` leftover is harmless; `verify` lists it and `recover` removes it |
 | A stored file was modified | Its SHA-256 no longer matches: kiosk refuses it and keeps the current schedule; `verify` reports it |
 | `active.json` damaged | Kiosk keeps serving what it has (503 after a restart); `verify` reports it; publishing or rolling back rewrites it |
 

@@ -114,7 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if bind_error is not None:
         return bind_error
     logger.info("Starting kiosk on %s:%s (log file: %s)", host, settings.port, log_file)
-    uvicorn.run("app.main:create_app", **uvicorn_options(settings, no_reload=args.no_reload))
+    uvicorn.run("app.main:create_kiosk_app", **uvicorn_options(settings, no_reload=args.no_reload))
     return 0
 
 

@@ -8,19 +8,27 @@
            version, atomic active.json swap, audited, can be rolled back)
         -> live at once if the date is TODAY; stored for later if it is in the future
 
+The day's schedule a file is combined with: for TODAY, what students see right now
+(`todays_choice`), so a schedule an Admin published by hand today is kept, not replaced;
+for a future day, that day's stored schedule (publish/dated/YYYY-MM-DD.json).
+
 Combining rules (per student; checked against the day's schedule AND earlier rows of the
 same file). A record = course + start + end + room, exactly as the kiosk would show it:
     identical record already present             -> duplicate, skipped (re-import is safe)
     same course, different time or room          -> CONFLICT ("changed_record")
     different course, overlapping times          -> CONFLICT ("overlapping_exam")
     otherwise                                    -> added
+A REPLACED file (same folder + name, different bytes) is also compared with the version it
+replaces: a record that version put in the day's schedule and the new one leaves out
+                                                 -> CONFLICT ("removed_record")
 ANY conflict rejects the WHOLE file: nothing goes live and the day's schedule is unchanged.
 An existing record is never overwritten or removed by this workflow; corrections go
 through the Admin-approved upload workflow (or a rollback).
 
 Dates: a folder for a past date is refused. Only the local date's schedule is ever
-activated here; a future day's schedule is activated by `roll_over()` once that day
-begins (the kiosk itself also refuses to serve a dated schedule on any other day).
+activated here. A future day's schedule is stored, and on that day `todays_choice` makes
+it the one students see: the KIOSK serves it by itself from midnight (it does not need
+the staff app to be running), and `roll_over()` records it in active.json.
 
 Authority: the trusted folder itself (Windows permissions on data/incoming), like the
 local CLI operator. Nothing here prints or logs student data: counts and codes only.
@@ -40,8 +48,8 @@ from openpyxl import Workbook
 
 from app.publishing.auth import Actor
 from app.publishing.errors import IntegrityError, StateError
-from app.publishing.fsutil import sha256_bytes
-from app.publishing.models import DraftState
+from app.publishing.fsutil import atomic_write_bytes, read_bytes_with_retry, sha256_bytes
+from app.publishing.models import ActivePointer, DatedHead, DraftState
 from app.publishing.service import PublishingService
 from app.schedule.models import IssueCode, ScheduleRejectedError
 from app.schedule.parser import (
@@ -83,6 +91,36 @@ class Combination:
     added: int
     duplicates: int
     conflicts: Counter[str]
+
+
+def chosen_today(pointer: ActivePointer | None, today: date) -> bool:
+    """The live schedule was chosen FOR today: today's dated schedule, or anything an Admin
+    published or rolled back to today (their choice stands for the rest of the day)."""
+    if pointer is None:
+        return False
+    if pointer.exam_date is not None:
+        return pointer.exam_date == today
+    return pointer.activated_at.astimezone().date() == today
+
+
+def todays_choice(
+    pointer: ActivePointer | None, head: DatedHead | None, today: date
+) -> ActivePointer | DatedHead | None:
+    """THE rule for which schedule students see today (local date). One function, used by
+    the kiosk (to serve it) and the staff app (to record it in active.json), so the two
+    can never disagree:
+        live schedule chosen for today             -> it
+        otherwise a schedule stored for today      -> that (a new exam day has begun)
+        otherwise an undated Admin publication     -> it (served until replaced)
+        otherwise (another day's dated schedule)   -> None: nothing is served
+    """
+    if pointer is not None and chosen_today(pointer, today):
+        return pointer
+    if head is not None:
+        return head
+    if pointer is not None and pointer.exam_date is None:
+        return pointer
+    return None
 
 
 def _overlaps(a: CombinableRow, b: CombinableRow) -> bool:
@@ -137,6 +175,29 @@ def build_workbook(rows: Sequence[CombinableRow]) -> bytes:
     return buffer.getvalue()
 
 
+def _removed(
+    base: Sequence[CombinableRow], new: Sequence[CombinableRow], replaces: bytes | None
+) -> Counter[str]:
+    """Records the REPLACED version of a file put in the day's schedule that the new version
+    leaves out. A record whose course is still there with other details is not counted
+    here: `combine` already reports it as a changed record."""
+    if replaces is None:
+        return Counter()
+    kept = {(r.student_number, r.assignment) for r in new}
+    courses = {(r.student_number, r.assignment.course_code) for r in new}
+    live = {(r.student_number, r.assignment) for r in base}
+    removed = 0
+    for old in read_combinable_rows(replaces):
+        key = (old.student_number, old.assignment)
+        if key not in live or key in kept:
+            continue  # not in the schedule (any more), or still in the file
+        code = old.assignment.course_code
+        if code is not None and (old.student_number, code) in courses:
+            continue  # changed, not removed
+        removed += 1
+    return Counter({"removed_record": removed}) if removed else Counter()
+
+
 def _counts(counter: Counter[str]) -> str:
     return ",".join(f"{code}:{n}" for code, n in sorted(counter.items()))
 
@@ -149,17 +210,45 @@ class DatedImporter:
         self._today = today
 
     def _base_rows(self, exam_date: date) -> tuple[CombinableRow, ...]:
-        """The day's current schedule (its newest version), integrity-checked."""
+        """The day's current schedule, integrity-checked. For today: what students see now
+        (which may be an Admin's publication from today); otherwise the stored day."""
         head = self._service.read_dated_head(exam_date)
-        if head is None:
+        base: ActivePointer | DatedHead | None = head
+        if exam_date == self._today():
+            base = todays_choice(self._service.read_active_pointer(), head, exam_date)
+            if isinstance(base, ActivePointer) and not chosen_today(base, exam_date):
+                base = None  # an older Admin publication is not today's schedule
+        if base is None:
             return ()
-        version, path = self._service.version_file(head.version_id)
-        data = path.read_bytes()
-        if sha256_bytes(data) != head.sha256 or version.sha256 != head.sha256:
+        version, path = self._service.version_file(base.version_id)
+        data = read_bytes_with_retry(path)
+        if sha256_bytes(data) != base.sha256 or version.sha256 != base.sha256:
             raise IntegrityError("the day's current schedule failed its integrity check")
         return read_combinable_rows(data)
 
-    def import_file(self, exam_date: date, name: str, data: bytes) -> AutoResult:
+    def received_copy(self, sha256: str) -> bytes | None:
+        """A dated workbook kept by `_remember`, if it exists and is intact."""
+        path = self._service.paths.received / f"{sha256}.xlsx"
+        try:
+            data = read_bytes_with_retry(path)
+        except FileNotFoundError:
+            return None
+        return data if sha256_bytes(data) == sha256 else None
+
+    def _remember(self, data: bytes) -> None:
+        """Keep the workbook whose records are now in a day's schedule, so a replacement of
+        the same file can be compared with it. Content-addressed and never modified."""
+        folder = self._service.paths.received
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{sha256_bytes(data)}.xlsx"
+        if not path.exists():
+            atomic_write_bytes(path, data)
+
+    def import_file(
+        self, exam_date: date, name: str, data: bytes, *, replaces: bytes | None = None
+    ) -> AutoResult:
+        """`replaces`: the earlier version of the SAME incoming file, when that version's
+        records were applied (see the module docstring, "removed_record")."""
         today = self._today()
         if exam_date < today:
             return AutoResult(AutoOutcome.PAST_DATE)
@@ -172,10 +261,14 @@ class DatedImporter:
         if internal:
             return AutoResult(AutoOutcome.CONFLICT, "in_file:" + _counts(internal))
         # 2. Combine with the day's schedule.
-        combined = combine(self._base_rows(exam_date), read_combinable_rows(data))
-        if combined.conflicts:
-            return AutoResult(AutoOutcome.CONFLICT, _counts(combined.conflicts))
+        base = self._base_rows(exam_date)
+        new_rows = read_combinable_rows(data)
+        combined = combine(base, new_rows)
+        conflicts = combined.conflicts + _removed(base, new_rows, replaces)
+        if conflicts:
+            return AutoResult(AutoOutcome.CONFLICT, _counts(conflicts))
         if combined.added == 0:
+            self._remember(data)
             return AutoResult(AutoOutcome.NO_NEW_RECORDS, f"duplicates:{combined.duplicates}")
         # 3. The existing pipeline: stage -> validate -> publish (atomic, audited).
         label = f"{exam_date.isoformat()} combined.xlsx"
@@ -196,6 +289,7 @@ class DatedImporter:
             exam_date=exam_date,
             activate=live,
         )
+        self._remember(data)
         logger.info(
             "Dated import for %s: %d record(s) added, %d duplicate(s); %s",
             exam_date.isoformat(),
@@ -211,22 +305,20 @@ class DatedImporter:
         )
 
     def roll_over(self) -> str | None:
-        """When a new exam day has begun, make that day's stored schedule live.
+        """When a new exam day has begun, record that day's stored schedule in active.json.
 
-        Activates today's schedule unless something chosen for TODAY is already live:
-        today's dated schedule (including an Admin's rollback to one of its versions), or
-        an Admin publish/rollback made today. Returns the activated version id, if any.
+        The kiosk already serves it from midnight (same rule, `todays_choice`); this makes
+        it official for the staff portal and the audit trail. Nothing happens if something
+        chosen for TODAY is already live: today's dated schedule (including an Admin's
+        rollback to one of its versions), or an Admin publish/rollback made today.
+        Returns the activated version id, if any.
         """
         today = self._today()
         head = self._service.read_dated_head(today)
         if head is None:
             return None
-        pointer = self._service.read_active_pointer()
-        if pointer is not None:
-            if pointer.exam_date == today:
-                return None
-            if pointer.exam_date is None and pointer.activated_at.astimezone().date() == today:
-                return None  # an Admin acted today: their choice stands
+        if todays_choice(self._service.read_active_pointer(), head, today) is not head:
+            return None
         try:
             self._service.activate_scheduled(
                 head.version_id, AUTO_IMPORT_ACTOR, f"Exam day {today.isoformat()} began"

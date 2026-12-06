@@ -19,6 +19,9 @@ Robustness rules:
     `settle_seconds` AND can be opened (Windows locks a file that is still being copied);
   * an unchanged file is never processed twice (ledger: name + size + timestamp), and a
     file whose bytes already exist as a draft is recorded as a duplicate, not re-imported;
+  * a CHANGED file (same name, new size or timestamp, e.g. a corrected copy) is processed
+    again. The ledger keeps only each file's latest outcome; EVERY outcome is also
+    appended to publish/import-history.jsonl, which is never rewritten;
   * every error is caught and recorded: a bad file can never stop the watcher or touch
     the active schedule. An UNEXPECTED error ("error" in the ledger, e.g. a disk or lock
     problem) is retried after ERROR_RETRY_SECONDS; refusals and conflicts are not (the
@@ -44,7 +47,14 @@ from pathlib import Path
 from app.publishing.auth import Actor
 from app.publishing.autoimport import DatedImporter
 from app.publishing.errors import PublishingError, SourceRejectedError
-from app.publishing.fsutil import atomic_write_model, read_model, sha256_bytes
+from app.publishing.fsutil import (
+    append_json_line,
+    atomic_write_model,
+    describe_failure,
+    read_model,
+    sha256_bytes,
+    unlink_with_retry,
+)
 from app.publishing.models import ImportEntry, ImportLedger
 from app.publishing.paths import DATED_FOLDER, safe_display_name
 from app.publishing.service import PublishingService
@@ -64,6 +74,14 @@ MAX_LEDGER_ENTRIES = 500
 # left by a process that crashed or was stopped mid-scan is taken over after this long.
 LOCK_STALE_SECONDS = 120.0
 ERROR_RETRY_SECONDS = 300.0
+# Dated-import outcomes whose records are in the day's schedule.
+_APPLIED = frozenset({"published", "scheduled", "no_new_records"})
+
+
+def safe_display_key(key: str) -> str:
+    """'2026-12-10/name.xlsx' -> the folder (a date) + the sanitised display name."""
+    folder, _, name = key.rpartition("/")
+    return f"{folder}/{safe_display_name(name)}" if folder else safe_display_name(name)
 
 
 def _code(exc: Exception) -> str:
@@ -89,8 +107,15 @@ class _ImportLock:
                 stale = True
             if not stale:
                 return False
-            self._path.unlink(missing_ok=True)
+            try:
+                unlink_with_retry(self._path)
+            except PermissionError:
+                return False  # still held open elsewhere: try again next scan
             return self.acquire()
+        except PermissionError:
+            # Windows: the lock file is briefly open elsewhere (e.g. being scanned).
+            logger.info("Import lock busy (import-lock); will try again next scan")
+            return False
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump({"pid": os.getpid(), "since": time.time()}, handle)
         self._held = True
@@ -106,8 +131,13 @@ class _ImportLock:
 
     def release(self) -> None:
         if self._held:
-            self._path.unlink(missing_ok=True)
             self._held = False
+            try:
+                unlink_with_retry(self._path)
+            except PermissionError:
+                # Never fail a finished scan over its lock: the file goes stale and is
+                # taken over after LOCK_STALE_SECONDS.
+                logger.warning("Import lock could not be removed (%s)", "import-lock")
 
 
 class FolderImporter:
@@ -146,6 +176,14 @@ class FolderImporter:
         except PublishingError:  # damaged: start fresh rather than stop importing
             logger.warning("Import ledger unreadable; starting a new one")
             return ImportLedger()
+
+    def _append_history(self, recorded: list[tuple[str, ImportEntry]]) -> None:
+        """Append-only record of every outcome (ids, counts and codes; no student data)."""
+        for key, entry in recorded:
+            append_json_line(
+                self._paths.import_history,
+                {"key": safe_display_key(key), **entry.model_dump(mode="json")},
+            )
 
     def _save_ledger(self, entries: dict[str, ImportEntry]) -> None:
         newest = sorted(entries.items(), key=lambda kv: kv[1].at, reverse=True)
@@ -221,7 +259,7 @@ class FolderImporter:
     def _scan(self) -> list[ImportEntry]:
         ledger = dict(self._load_ledger().entries)
         now = self._monotonic()
-        recorded: list[ImportEntry] = []
+        recorded: list[tuple[str, ImportEntry]] = []
         seen: set[str] = set()
         for key, item, exam_date in self._candidates():
             name = item.name
@@ -231,7 +269,7 @@ class FolderImporter:
             try:
                 if item.is_symlink() or not item.is_file(follow_symlinks=False):
                     refused = self._refuse_once(ledger, key, 0, 0, "not_a_regular_file", exam_date)
-                    recorded += [refused] if refused else []
+                    recorded += [(key, refused)] if refused else []
                     continue
                 stat = item.stat(follow_symlinks=False)
             except OSError:
@@ -243,7 +281,7 @@ class FolderImporter:
                     continue  # this exact file was already handled
             if size > limits.MAX_FILE_BYTES:
                 refused = self._refuse_once(ledger, key, size, mtime, "file_too_large", exam_date)
-                recorded += [refused] if refused else []
+                recorded += [(key, refused)] if refused else []
                 continue
             pending = self._pending.get(key)
             if pending is None or pending[:2] != (size, mtime):
@@ -253,21 +291,22 @@ class FolderImporter:
                 continue
             if self._lock is not None:
                 self._lock.refresh()
-            entry = self._process(key, size, mtime, exam_date)
+            entry = self._process(key, size, mtime, exam_date, previous)
             if entry is None:
                 continue  # still locked by the copy; keep waiting
             self._pending.pop(key, None)
             ledger[key] = entry
-            recorded.append(entry)
+            recorded.append((key, entry))
         self._pending = {k: v for k, v in self._pending.items() if k in seen}
         if recorded:
+            self._append_history(recorded)  # first: history is never lost to a crash
             self._save_ledger(ledger)
         if self._dated is not None:
             try:
                 self._dated.roll_over()  # a new exam day began: make its schedule live
             except Exception as exc:  # noqa: BLE001 - never stop the watcher
-                logger.error("Exam-day roll-over failed: %s", type(exc).__name__)
-        return recorded
+                logger.error("Exam-day roll-over failed: %s", describe_failure(exc))
+        return [entry for _, entry in recorded]
 
     def _retry_due(self, previous: ImportEntry) -> bool:
         """An unexpected error may have been temporary: try the same file again later."""
@@ -299,7 +338,12 @@ class FolderImporter:
         return entry
 
     def _process(
-        self, name: str, size: int, mtime: int, exam_date: date | None = None
+        self,
+        name: str,
+        size: int,
+        mtime: int,
+        exam_date: date | None = None,
+        previous: ImportEntry | None = None,
     ) -> ImportEntry | None:
         try:
             path = self._paths.resolve_incoming(name)  # traversal / symlink re-check
@@ -318,7 +362,7 @@ class FolderImporter:
             return None  # changed while reading: wait for it to settle again
         digest = sha256_bytes(data)
         if exam_date is not None and self._dated is not None:
-            return self._process_dated(name, size, mtime, exam_date, data, digest)
+            return self._process_dated(name, size, mtime, exam_date, data, digest, previous)
         duplicate = self._service.find_draft_by_sha256(digest)
         if duplicate is not None:
             logger.info("Incoming file is a duplicate of draft %s", duplicate.draft_id)
@@ -330,7 +374,7 @@ class FolderImporter:
         except SourceRejectedError as exc:
             return self._entry(name, size, mtime, "refused", sha256=digest, detail=_code(exc))
         except Exception as exc:  # noqa: BLE001 - one bad file must never stop the watcher
-            logger.error("Incoming file import failed: %s", type(exc).__name__)
+            logger.error("Incoming file import failed: %s", describe_failure(exc))
             return self._entry(name, size, mtime, "error", sha256=digest, detail=type(exc).__name__)
         logger.info("Incoming file imported as draft %s (%s)", draft.draft_id, draft.state.value)
         return self._entry(
@@ -344,13 +388,32 @@ class FolderImporter:
         )
 
     def _process_dated(
-        self, name: str, size: int, mtime: int, exam_date: date, data: bytes, digest: str
+        self,
+        name: str,
+        size: int,
+        mtime: int,
+        exam_date: date,
+        data: bytes,
+        digest: str,
+        previous: ImportEntry | None = None,
     ) -> ImportEntry:
         assert self._dated is not None  # noqa: S101 - caller checked
         try:
-            result = self._dated.import_file(exam_date, name, data)
+            replaces = None
+            if (
+                previous is not None
+                and previous.sha256 not in (None, digest)
+                and previous.status in _APPLIED
+            ):
+                # The same file was replaced: compare with the version whose records are
+                # in the day's schedule (a copy is kept from the time it was imported).
+                replaces = self._dated.received_copy(previous.sha256 or "")
+                if replaces is None:
+                    logger.warning("Replaced file: earlier version not kept; additions only")
+            result = self._dated.import_file(exam_date, name, data, replaces=replaces)
         except Exception as exc:  # noqa: BLE001 - one bad file must never stop the watcher
-            logger.error("Dated import failed: %s", type(exc).__name__)
+            # Type + failing file operation and path category (never a name or record).
+            logger.error("Dated import failed: %s", describe_failure(exc))
             return self._entry(
                 name,
                 size,
@@ -376,13 +439,17 @@ class FolderImporter:
     def run_forever(self, interval: float, stop: threading.Event | None = None) -> None:
         """Scan every `interval` seconds until `stop` is set. Never raises."""
         stop = stop or threading.Event()
-        logger.info("Watching the incoming folder every %.1f s (drafts only)", interval)
+        logger.info(
+            "Watching the incoming folder every %.1f s (%s)",
+            interval,
+            "drafts; dated folders published automatically" if self._dated else "drafts only",
+        )
         while not stop.is_set():
             try:
                 self.scan_once()
                 self.last_scan_error = None
             except Exception as exc:  # noqa: BLE001 - keep watching whatever happens
-                logger.error("Incoming folder scan failed: %s", type(exc).__name__)
+                logger.error("Incoming folder scan failed: %s", describe_failure(exc))
                 self.last_scan_error = type(exc).__name__
             self.last_scan_at = self._clock()
             stop.wait(interval)

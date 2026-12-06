@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import date
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -28,7 +29,7 @@ from app.api import health, lookup
 from app.config import Settings, get_settings
 from app.publishing.service import PublishingService
 from app.publishing.watcher import PublicationWatcher, SyncResult
-from app.runtime import StatusFile
+from app.runtime import StatusFile, configure_logging
 from app.schedule.models import ScheduleRejectedError
 from app.schedule.store import ScheduleStore
 from app.security.headers import SecurityHeadersMiddleware
@@ -79,10 +80,23 @@ def _create_api(settings: Settings, store: ScheduleStore, limiter: LookupRateLim
     return api
 
 
+def create_kiosk_app() -> FastAPI:
+    """What `python -m app` serves (uvicorn factory). With development auto-reload, uvicorn
+    runs the app in a NEW process that does not inherit the log set-up, so without this the
+    kiosk's own messages ("Kiosk now serving ...") never reached logs/kiosk.log."""
+    settings = get_settings()
+    configure_logging(settings, "kiosk")  # idempotent: replaces only our own handlers
+    return create_app(settings)
+
+
 def create_app(
-    settings: Settings | None = None, *, schedule_store: ScheduleStore | None = None
+    settings: Settings | None = None,
+    *,
+    schedule_store: ScheduleStore | None = None,
+    today: Callable[[], date] = date.today,
 ) -> FastAPI:
-    """Build the app. Tests pass ``schedule_store`` to inject synthetic data.
+    """Build the app. Tests pass ``schedule_store`` to inject synthetic data, and ``today``
+    (the exam day, LOCAL date) to test day roll-over.
 
     Schedule source, in order:
       1. ``schedule_store`` injected by tests;
@@ -103,7 +117,10 @@ def create_app(
         _load_override(settings, store)
     else:
         watcher = PublicationWatcher(
-            PublishingService(settings.data_dir), store, interval=settings.publish_poll_seconds
+            PublishingService(settings.data_dir),
+            store,
+            interval=settings.publish_poll_seconds,
+            today=today,
         )
         if watcher.sync_once() is SyncResult.NONE and schedule_store is None:
             logger.warning("No schedule has been published yet; lookups will return 503")

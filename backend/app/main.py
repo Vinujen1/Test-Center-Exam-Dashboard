@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import date
@@ -28,6 +29,7 @@ from app import __version__
 from app.api import health, lookup
 from app.config import Settings, get_settings
 from app.publishing.service import PublishingService
+from app.publishing.uploads import UploadsImporter
 from app.publishing.watcher import PublicationWatcher, SyncResult
 from app.runtime import StatusFile, configure_logging
 from app.schedule.models import ScheduleRejectedError
@@ -103,7 +105,9 @@ def create_app(
       2. KIOSK_SCHEDULE_PATH development override (no publication polling);
       3. otherwise the ACTIVE PUBLICATION (data/publish/active.json), loaded now and
          re-checked every KIOSK_PUBLISH_POLL_SECONDS while the server runs.
-    The kiosk only READS the publish folder; it has no way to publish.
+    The kiosk has no HTTP way to publish. Its only writer is the uploads-folder importer
+    (KIOSK_UPLOADS_AUTO_IMPORT, app.publishing.uploads): workbooks staff copy into
+    data/uploads/ are imported for today, published, and confirmed by this kiosk.
     """
     settings = settings or get_settings()
     store = schedule_store if schedule_store is not None else ScheduleStore()
@@ -113,17 +117,33 @@ def create_app(
     )
 
     watcher: PublicationWatcher | None = None
+    uploads: UploadsImporter | None = None
     if schedule_store is None and settings.schedule_path is not None:
         _load_override(settings, store)
     else:
+        service = PublishingService(
+            settings.data_dir, significant_drop_ratio=settings.significant_drop_ratio
+        )
         watcher = PublicationWatcher(
-            PublishingService(settings.data_dir),
+            service,
             store,
             interval=settings.publish_poll_seconds,
             today=today,
         )
         if watcher.sync_once() is SyncResult.NONE and schedule_store is None:
             logger.warning("No schedule has been published yet; lookups will return 503")
+        if settings.uploads_auto_import:
+            # The ONE owner of data/uploads/ (the staff portal never reads it).
+            uploads = UploadsImporter(
+                service,
+                settle_seconds=settings.import_settle_seconds,
+                today=today,
+                verifier=watcher.confirm_serving,
+            )
+            try:
+                service.paths.uploads.mkdir(parents=True, exist_ok=True)  # visible at once
+            except OSError as exc:
+                logger.error("Cannot create the uploads folder (%s)", type(exc).__name__)
 
     frontend_ok = (settings.frontend_dist / "index.html").is_file()
     status = StatusFile(settings, "kiosk")
@@ -143,16 +163,36 @@ def create_app(
             "serving_version": watcher.loaded_version if watcher else None,
             "last_check_result": watcher.last_result if watcher else None,
             "last_checked_at": watcher.last_checked_at if watcher else None,
+            "uploads_importer_enabled": uploads is not None,
+            "uploads_importer_running": uploads_thread is not None and uploads_thread.is_alive(),
+            "uploads_last_scan_at": uploads.last_scan_at if uploads else None,
+            "uploads_last_scan_error": uploads.last_scan_error if uploads else None,
         }
+
+    uploads_thread: threading.Thread | None = None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        nonlocal uploads_thread
+        stop = threading.Event()
+        if uploads is not None:
+            uploads_thread = threading.Thread(
+                target=uploads.run_forever,
+                args=(settings.import_poll_seconds, stop),
+                name="uploads-folder-import",
+                daemon=True,  # never keeps a stopping server alive
+            )
+            uploads_thread.start()
         tasks = [asyncio.create_task(status.run_forever(status_fields))]
         if watcher is not None and settings.publish_poll_seconds > 0:
             tasks.append(asyncio.create_task(watcher.run_forever()))
         try:
             yield
         finally:
+            stop.set()
+            if uploads_thread is not None:
+                # A scan in progress finishes (it is never cut half-way by us); bounded.
+                await asyncio.to_thread(uploads_thread.join, 30)
             for task in tasks:
                 task.cancel()
                 with suppress(asyncio.CancelledError):

@@ -25,6 +25,140 @@ flowchart LR
 | Active schedule | `publish/active.json` names one version | **Yes** |
 | Previous versions | other `versions/` folders | No, unless rolled back to |
 
+## The uploads folder: the day-to-day workflow (ON by default)
+
+Staff copy Excel workbooks into **one** folder, `data\uploads\`, and nothing else.
+No dated folders, no portal, no restart, no command.
+
+```mermaid
+flowchart LR
+  U["data/uploads/*.xlsx<br/>(staff copy files)"] -->|"settled copy<br/>(same size+time 3 s, opens)"| C{"validate ALONE<br/>(same parser)"}
+  C -->|rejected| R["REJECTED<br/>nothing changes"]
+  C --> M{"combine with<br/>TODAY's schedule"}
+  M -->|"changed / overlapping /<br/>removed record"| X["CONFLICT<br/>nothing changes"]
+  M -->|"nothing new"| N["already imported"]
+  M -->|"new records"| P["publish: new version,<br/>exam_date = today,<br/>atomic active.json"]
+  P --> K["kiosk loads it NOW<br/>+ looks up every student"]
+  K --> S["published -> loaded -> verified"]
+```
+
+**Owner.** The **kiosk process** (`python -m app`) runs the importer on a background
+thread, because the kiosk is the service that is always running. The Staff Portal never
+reads `data\uploads\`, so there is exactly one owner. Every scan also holds
+`publish\.import.lock`, the lock the Staff Portal's `incoming\` importer takes, so the two
+importers never combine-and-publish at the same time. (`app/publishing/uploads.py`)
+
+**Which day.** A workbook belongs to the **local date (this PC's clock and time zone) on
+which its content is first imported**. Nothing is read from the file name. The ledger
+`publish\uploads-ledger.json` remembers, per file, the content (SHA-256) and the exam day
+it was imported for, so:
+
+| What staff do | Result |
+|---|---|
+| Copy a new workbook | Imported for **today** |
+| Leave yesterday's workbooks in the folder | Nothing: they stay yesterday's. After midnight the kiosk stops serving yesterday's schedule by itself |
+| Restart the PC / services | Nothing is imported twice |
+| Copy the same file again (same bytes) | Nothing: "already imported" |
+| Open yesterday's workbook and save it without changing a record | Nothing: same records, so it is still yesterday's |
+| Overwrite a file **imported today** with a corrected copy | Added records are applied. A changed or removed record rejects the **whole** file (CONFLICT); nothing changes |
+| Reuse a name day after day with **new** records | Imported for today |
+| A file that could not be imported before its day ended (computer off, file locked all evening) | **Not** moved to the next day by itself; reported. Save it again, or copy it in under a new name, to import it for today |
+| Delete a workbook from the folder | Its students stay published (records are only removed by a manager, below) |
+
+Combining rules are exactly those of the dated folders below: identical record skipped;
+same course with another time/room, or an overlapping exam, rejects the file; a file
+that contradicts itself is rejected.
+
+**Status for staff (no logs needed).**
+
+- `data\uploads\IMPORT-STATUS.txt`: one line per workbook in plain words (written by the
+  kiosk; rewritten when something changes).
+- `Check-Status.cmd` (`diagnose.ps1`): "Uploads folder importer running" and the last
+  10 workbooks with their outcome.
+- Staff Portal > Validation results > *Incoming folder activity*: the same outcomes,
+  shown as `uploads\<name>`.
+
+| Status (ledger) | Meaning |
+|---|---|
+| `detected` | Seen; waiting for the copy to finish |
+| `waiting` | Cannot be opened: still being copied, or open in Excel (`file_in_use_long` after 2 minutes: staff are asked to close it) |
+| `processing` | Being validated, combined and published (recorded BEFORE publishing) |
+| `retrying` | A temporary Windows file-access error; retried after 15 s, 30 s, 60 s, 120 s |
+| `published` | Live: published, **loaded** by the kiosk and **verified** (every student in the file found by a lookup) |
+| `published_unconfirmed` | Published, but the kiosk has not confirmed it yet; re-checked every 30 s |
+| `no_new_records` | Already imported: every record was already in today's schedule |
+| `conflict` / `rejected` | Rejected; nothing changed |
+| `failed` | Needs attention: gave up after 5 attempts, or its day ended (`not_imported_before_day_ended`) |
+
+**Reliability.** The publication itself uses the existing pipeline unchanged (staged
+version folder renamed into place, atomic `active.json`, Windows file-lock retries in
+`fsutil.py`, publication lock, audit). On top of that: a write-ahead `processing` record
+(a crash or restart mid-import resumes; if the version was already published, the
+re-run finds nothing new and reports `published` / `recovered`, never a duplicate);
+bounded retries; one failing file never stops the others.
+
+**Privacy.** File names can contain a student number, so the ledger is keyed by a hash of
+the name, and the name is stored and shown only with every run of 7+ digits replaced by
+`[number]`. Logs use an 8-character key, never the name.
+
+**Configuration.** `KIOSK_UPLOADS_AUTO_IMPORT=true` (the default). Uses the existing
+`KIOSK_IMPORT_POLL_SECONDS` (3) and `KIOSK_IMPORT_SETTLE_SECONDS` (3). `false` turns the
+folder off (the kiosk then never writes to `data\publish\`).
+
+### Correcting a schedule (managers)
+
+The uploads folder **adds**; it never overwrites or removes a published record. To change
+or remove one:
+
+1. **A whole file was wrong** (wrong day, wrong export): Staff Portal > **Version
+   history** > the version before it > **Roll back** (Admin). The kiosk follows within
+   seconds. The wrong file, still in `data\uploads\`, is **not** imported again (it is
+   unchanged); delete it so nobody is confused. Later uploads today build on the
+   rolled-back schedule.
+2. **One record is wrong** (room, time): Staff Portal > Dashboard > **Download current Excel**
+   (Admin), correct the record in Excel, **Upload Excel**, read the validation report,
+   **Publish** with a reason. Later workbooks copied into `data\uploads\` today are added
+   to this corrected schedule.
+3. Do not try to correct by re-copying a changed file into `data\uploads\`: it is
+   rejected as a conflict on purpose (IMPORT-STATUS.txt says so).
+
+Note: a schedule published by hand in the Staff Portal is **undated** (existing
+behaviour). On a later day it is replaced as soon as that day's first workbook is
+imported; until then the kiosk keeps serving it. On a day without uploads after a manual
+correction, roll back to that day's own version, or copy that day's workbooks in early.
+
+### Migration (existing installations) and coexistence
+
+Nothing existing is moved, deleted or re-imported:
+
+- `data\uploads\` is created empty when the updated kiosk starts. Existing files in
+  `data\incoming\` (root and dated folders), `data\publish\` (versions, `active.json`,
+  `dated\`, ledgers, audit, history) are untouched and keep working exactly as before.
+- The live schedule after the update is the one that was live before it.
+- Future-dated schedules prepared with the dated folders stay stored and go live on their
+  day; workbooks copied into `data\uploads\` on that day are **added** to them.
+- Do **not** copy old workbooks from `data\incoming\` into `data\uploads\`: they would be
+  imported for **today**. Copy only today's workbooks.
+- The dated folders (`data\incoming\YYYY-MM-DD\`, `KIOSK_AUTO_IMPORT_DATED_FOLDERS`) stay
+  available as the **advanced** way to prepare a future day.
+
+Steps: stop the services (`Stop-TestCentre.cmd`), update the code, start them
+(`Start-TestCentre.cmd`), run `Check-Status.cmd` ("Uploads folder importer running"),
+then copy one test workbook with a **fictional** student number into `data\uploads\`
+and look it up.
+
+**Undo the change:** set `KIOSK_UPLOADS_AUTO_IMPORT=false` in `backend\.env` and restart
+(or deploy the previous code). Schedules already published from `data\uploads\` are
+normal versions: they stay in the history and can be rolled back like any other. The
+extra files (`data\uploads\`, `publish\uploads-ledger.json`) can be left in place.
+
+If `publish\uploads-ledger.json` is ever damaged, it is kept as
+`publish\uploads-ledger.damaged-<time>.json` for IT and a new one is started. Workbooks
+already in `data\uploads\` that were last changed **before today** are then **not**
+imported (they may be an earlier day's); IMPORT-STATUS.txt says "NOT IMPORTED - the import
+record was lost". If one of them is really for today, save it again. Workbooks changed
+today are imported normally (records already in today's schedule are skipped).
+
 ## Importing from the incoming folder (no command needed)
 
 1. Copy a workbook into `data\incoming\` (File Explorer is fine).
@@ -189,7 +323,13 @@ icacls data\incoming /inheritance:r /grant:r "KIOSK\ExamScheduleStaff:(OI)(CI)M"
   "KIOSK\ExamScheduleAdmins:(OI)(CI)M" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
 ```
 
-- The kiosk process only **reads** `publish\`; it cannot publish even if compromised.
+- With `KIOSK_UPLOADS_AUTO_IMPORT=true` (default) the **kiosk process publishes** what is
+  copied into `uploads\`, so its account needs **Modify** on `publish\` and `uploads\`
+  (on the Test Centre PC both services run as the same signed-in account, so nothing
+  changes). **Write access to `uploads\` is the authorisation to publish today's
+  schedule**: grant Modify on `uploads\` only to authorised Test Centre staff, never to
+  students. The kiosk still has no HTTP endpoint that writes anything.
+- With `KIOSK_UPLOADS_AUTO_IMPORT=false` the kiosk process only **reads** `publish\`.
 - With `KIOSK_AUTO_IMPORT_DATED_FOLDERS=true`, **write access to `incoming\` becomes the
   authorisation to publish dated schedules.** Grant Modify on `incoming\` only to the
   accounts allowed to publish (e.g. only `ExamScheduleAdmins`), never to students or to

@@ -121,10 +121,12 @@ Use **synthetic records only**: confirm the Staff Portal can sign in with a deve
 
 ## 2. Daily use: update exam schedules
 
-Staff have **two** ways to submit Excel files:
+Staff normally use **one folder**, `data\uploads\`. The other ways remain for corrections
+and advanced use:
 
 | Method | Staff action | When does kiosk update? |
 |---|---|---|
+| **Uploads folder (daily)** | Copy today's `.xlsx` into `data\uploads\`; read `data\uploads\IMPORT-STATUS.txt` | **Automatically within ~10 s**, for **today** (the kiosk imports, publishes and checks it itself; no portal, no restart) |
 | **Staff Portal** | On laptop, open <http://127.0.0.1:8100>, upload `.xlsx`, review validation | **Only after Admin publishes** |
 | **Local incoming folder** | Copy `.xlsx` into `data\incoming\YYYY-MM-DD\` | Automatically **only if** trusted dated-folder auto-publishing is enabled and the importer is running |
 
@@ -159,6 +161,18 @@ cd backend
 If anything is missing or unusable (wrong IDs, expired or mismatched certificate, libraries not installed), the Staff Portal **does not start**; `Check-Status.cmd` shows why. The full design, IT requirements and the remaining real-sign-in test plan are in [docs/authentication.md](docs/authentication.md#13-what-remains-for-a-real-microsoft-sign-in-test).
 
 **Important:** Publishing a complete replacement workbook can remove records from the active schedule. Check the report and record counts before publishing. If a file is rejected, fix the source and upload again.
+
+### Uploads folder — the daily workflow
+
+Copy today's workbook(s) into `data\uploads\`. The running kiosk (`python -m app`) notices
+each file after the copy finishes, validates it with the normal parser, adds its records to
+**today's** schedule (local date; never taken from the file name), publishes a new version
+(history and rollback as usual), loads it and looks up every student in the file to confirm.
+`data\uploads\IMPORT-STATUS.txt` explains every file in plain words. Yesterday's files may
+stay in the folder (they are never moved to today); duplicates are skipped; a file that
+contradicts published records is rejected as a whole. Corrections are made by an Admin in
+the Staff Portal. Details, migration and rollback: [docs/publishing.md](docs/publishing.md),
+"The uploads folder". Turn off with `KIOSK_UPLOADS_AUTO_IMPORT=false`.
 
 ### Local folder — import without opening the portal
 

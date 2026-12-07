@@ -63,6 +63,7 @@ from app.publishing.models import (
     LocationEntry,
     Rejection,
     ScheduleComparison,
+    UploadsLedger,
     ValidationSummary,
     VersionRecord,
 )
@@ -158,16 +159,44 @@ class PublishingService:
         append_json_line(self.paths.audit, entry | fields)
 
     def import_status(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Recent incoming-folder import outcomes, newest first (non-sensitive)."""
+        """Recent folder import outcomes (incoming/ AND uploads/), newest first.
+        Non-sensitive: display names (long numbers masked for uploads), codes and counts."""
+        entries: list[tuple[datetime, dict[str, Any]]] = []
         try:
             ledger = read_model(self.paths.import_ledger, ImportLedger)
+            entries += [
+                (e.at, e.model_dump(mode="json", exclude={"mtime_ns"}))
+                for e in ledger.entries.values()
+            ]
         except FileNotFoundError:
-            return []
+            pass
         except MetadataError:
             logger.warning("Import ledger unreadable")
-            return []
-        entries = sorted(ledger.entries.values(), key=lambda e: e.at, reverse=True)
-        return [e.model_dump(mode="json", exclude={"mtime_ns"}) for e in entries[:limit]]
+        try:
+            uploads = read_model(self.paths.uploads_ledger, UploadsLedger)
+            entries += [
+                (
+                    e.at,
+                    {
+                        "file": f"uploads\\{e.file}",
+                        "size": e.size,
+                        "status": e.status,
+                        "detail": e.detail,
+                        "draft_id": e.draft_id,
+                        "at": e.at.isoformat(),
+                        "exam_date": e.exam_date.isoformat() if e.exam_date else None,
+                        "version_id": e.version_id,
+                    },
+                )
+                for e in uploads.entries.values()
+                if not e.missing
+            ]
+        except FileNotFoundError:
+            pass
+        except MetadataError:
+            logger.warning("Uploads ledger unreadable")
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in entries[:limit]]
 
     def record_event(self, event: str, actor: Actor, **fields: str) -> None:
         """Public audit hook for callers (e.g. the staff API logs denied attempts)."""

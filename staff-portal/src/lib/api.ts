@@ -44,7 +44,15 @@ export type FolderImport = {
     | "scheduled"
     | "no_new_records"
     | "conflict"
-    | "past_date";
+    | "past_date"
+    // data/uploads (imported for today by the Student Dashboard)
+    | "rejected"
+    | "detected"
+    | "waiting"
+    | "processing"
+    | "retrying"
+    | "published_unconfirmed"
+    | "failed";
   detail: string;
   draft_id: string | null;
   at: string;

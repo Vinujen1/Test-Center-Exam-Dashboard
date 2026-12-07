@@ -204,10 +204,15 @@ def _counts(counter: Counter[str]) -> str:
 
 class DatedImporter:
     def __init__(
-        self, service: PublishingService, *, today: Callable[[], date] = date.today
+        self,
+        service: PublishingService,
+        *,
+        today: Callable[[], date] = date.today,
+        actor: Actor = AUTO_IMPORT_ACTOR,
     ) -> None:
         self._service = service
         self._today = today
+        self._actor = actor  # recorded in the audit trail (which folder published)
 
     def _base_rows(self, exam_date: date) -> tuple[CombinableRow, ...]:
         """The day's current schedule, integrity-checked. For today: what students see now
@@ -225,6 +230,12 @@ class DatedImporter:
         if sha256_bytes(data) != base.sha256 or version.sha256 != base.sha256:
             raise IntegrityError("the day's current schedule failed its integrity check")
         return read_combinable_rows(data)
+
+    def already_applied(self, exam_date: date, data: bytes) -> bool:
+        """Every record of this workbook is in the day's schedule (e.g. an import that was
+        interrupted after it published). Read-only."""
+        combined = combine(self._base_rows(exam_date), read_combinable_rows(data))
+        return combined.added == 0 and not combined.conflicts
 
     def received_copy(self, sha256: str) -> bytes | None:
         """A dated workbook kept by `_remember`, if it exists and is intact."""
@@ -273,7 +284,7 @@ class DatedImporter:
         # 3. The existing pipeline: stage -> validate -> publish (atomic, audited).
         label = f"{exam_date.isoformat()} combined.xlsx"
         draft = self._service.stage_upload(
-            build_workbook(combined.rows), label, AUTO_IMPORT_ACTOR, via="auto"
+            build_workbook(combined.rows), label, self._actor, via="auto"
         )
         if draft.state is not DraftState.VALIDATED:
             code = draft.rejection.reason if draft.rejection else "not_validated"
@@ -281,7 +292,7 @@ class DatedImporter:
         live = exam_date == today
         version = self._service.publish(
             draft.draft_id,
-            AUTO_IMPORT_ACTOR,
+            self._actor,
             reason=f"Automatic import for {exam_date.isoformat()}",
             # Not a replacement: the day's schedule only grows. The size-drop guard is for
             # an Admin replacing one schedule with another.
@@ -321,7 +332,7 @@ class DatedImporter:
             return None
         try:
             self._service.activate_scheduled(
-                head.version_id, AUTO_IMPORT_ACTOR, f"Exam day {today.isoformat()} began"
+                head.version_id, self._actor, f"Exam day {today.isoformat()} began"
             )
         except StateError:
             return None

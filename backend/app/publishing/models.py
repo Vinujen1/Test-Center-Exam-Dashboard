@@ -141,6 +141,47 @@ class ImportLedger(_Record):
     entries: dict[str, ImportEntry] = Field(default_factory=dict)
 
 
+class PriorImport(_Record):
+    """The last APPLIED content of an uploads file, kept while a changed copy is checked:
+    a corrected copy is compared with it, and an unchanged copy restores it."""
+
+    sha256: str
+    status: str
+    detail: str = ""
+    exam_date: date | None = None
+    version_id: str | None = None
+    kiosk_loaded: bool = False
+    kiosk_verified: bool = False
+
+
+class UploadEntry(_Record):
+    """What happened to one workbook in data/uploads/ (no cell values, no raw file name)."""
+
+    file: str  # display name with long digit runs masked (a name may hold a student number)
+    size: int
+    mtime_ns: int
+    sha256: str | None = None
+    status: str  # app.publishing.uploads.UploadStatus
+    detail: str = ""  # codes and counts only
+    detected_on: date  # LOCAL date this version of the file was first seen
+    exam_date: date | None = None  # the day its records were (or are being) imported into
+    version_id: str | None = None
+    draft_id: str | None = None
+    kiosk_loaded: bool = False  # the running kiosk loaded the published version
+    kiosk_verified: bool = False  # ...and every student in the file can be looked up
+    attempts: int = 0  # temporary failures so far (bounded, see uploads.MAX_ATTEMPTS)
+    retry_at: datetime | None = None
+    missing: bool = False  # the file has been removed from the folder (records are kept)
+    prior: PriorImport | None = None
+    at: datetime
+
+
+class UploadsLedger(_Record):
+    """SHA-256 of the file name -> latest outcome. Survives restarts and midnight."""
+
+    entries: dict[str, UploadEntry] = Field(default_factory=dict)
+
+
 class ActivePointer(_Record):
     """The ONE file that says which version is live. Replaced atomically, never edited."""
 

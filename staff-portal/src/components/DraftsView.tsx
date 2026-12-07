@@ -124,7 +124,10 @@ export function DraftsView() {
           Incoming folder activity{imports.data ? ` (${imports.data.length})` : ""}
         </summary>
         <p className="mt-1 text-sm text-otu-navy/75">
-          Workbooks copied directly into the protected incoming folder are checked automatically
+          Workbooks copied into the uploads folder (data\uploads, shown as &quot;uploads\…&quot;) are
+          added to today&apos;s schedule automatically by the Student Dashboard; its
+          IMPORT-STATUS.txt file explains each result. Workbooks copied directly into the protected
+          incoming folder are checked automatically
           within a few seconds of the copy finishing and appear above as drafts: an administrator
           must publish them. Workbooks copied into a dated folder (incoming\YYYY-MM-DD) are
           published automatically when that option is turned on. Use Refresh to see new arrivals.

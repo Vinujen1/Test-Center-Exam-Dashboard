@@ -30,6 +30,7 @@ from app.runtime import (
     clear_config_error,
     configure_logging,
     report_config_error,
+    running_normally,
     stopped_by_staff,
 )
 from app.tls import EXIT_TLS_INVALID, check_tls_files
@@ -110,7 +111,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings.port,
         )
     wait = settings.lan_wait_seconds if settings.network_facing else 0
-    bind_error = check_bindable(host, settings.port, wait_seconds=wait)
+    bind_error = check_bindable(
+        host,
+        settings.port,
+        wait_seconds=wait,
+        already_running=lambda: running_normally(settings, "kiosk", settings.port),
+    )
     if bind_error is not None:
         return bind_error
     logger.info("Starting kiosk on %s:%s (log file: %s)", host, settings.port, log_file)

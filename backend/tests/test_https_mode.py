@@ -202,7 +202,9 @@ def test_kiosk_starts_https_with_valid_certificate(
     assert kiosk_entry.main([]) == 0
     assert captured["host"] == BIND_IP
     assert captured["ssl_certfile"] == str(cert)
-    assert bound == [(BIND_IP, 8000, {"wait_seconds": 180})]
+    [(host, port, options)] = bound
+    assert (host, port, options["wait_seconds"]) == (BIND_IP, 8000, 180)
+    assert callable(options["already_running"])  # a healthy instance is not a failure
 
 
 @pytest.mark.parametrize(

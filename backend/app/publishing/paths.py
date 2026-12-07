@@ -1,7 +1,10 @@
 """Where everything lives, and the rules for paths, names and ids.
 
     <data_dir>/                      (git-ignored; default <project>/data)
-      incoming/                      staff drop candidate .xlsx files here (read-only to us)
+      uploads/                       THE staff folder: workbooks are imported for TODAY and
+                                     published automatically by the kiosk (app.publishing.uploads)
+        IMPORT-STATUS.txt            plain-text result of every workbook (written by us)
+      incoming/                      advanced: drafts (root) or dated folders (YYYY-MM-DD/)
       publish/
         drafts/<draft_id>/           schedule.xlsx + draft.json
         versions/<version_id>/       schedule.xlsx + version.json   (never modified)
@@ -59,6 +62,20 @@ class PublishPaths:
     @property
     def incoming(self) -> Path:
         return self.data_dir / "incoming"
+
+    @property
+    def uploads(self) -> Path:
+        """The ONE folder staff use day to day (see app.publishing.uploads)."""
+        return self.data_dir / "uploads"
+
+    @property
+    def uploads_status_text(self) -> Path:
+        return self.uploads / "IMPORT-STATUS.txt"
+
+    @property
+    def uploads_ledger(self) -> Path:
+        """Hashed file name -> latest outcome (what was already imported, and for which day)."""
+        return self.publish / "uploads-ledger.json"
 
     @property
     def publish(self) -> Path:

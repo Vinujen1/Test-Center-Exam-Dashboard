@@ -24,6 +24,7 @@ def make_settings(**overrides: object) -> Settings:
     overrides.setdefault("data_dir", Path(tempfile.mkdtemp(prefix="kiosk-test-")))
     overrides.setdefault("publish_poll_seconds", 0)
     overrides.setdefault("staff_folder_import", False)  # background watcher: opt in per test
+    overrides.setdefault("uploads_auto_import", False)  # kiosk uploads importer: opt in
     # Status files and logs go to a temporary folder, never the project's logs/.
     overrides.setdefault("log_dir", Path(tempfile.mkdtemp(prefix="kiosk-logs-")))
     return Settings(_env_file=None, **overrides)  # type: ignore[call-arg]

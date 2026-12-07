@@ -28,14 +28,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 from enum import StrEnum
 
 from app.publishing.autoimport import todays_choice
 from app.publishing.errors import IntegrityError, PublishingError
 from app.publishing.service import PublishingService
-from app.schedule.models import ScheduleRejectedError
+from app.schedule.models import NoActiveScheduleError, ScheduleRejectedError
+from app.schedule.parser import CombinableRow
 from app.schedule.store import ScheduleStore
 
 logger = logging.getLogger(__name__)
@@ -66,24 +69,65 @@ class PublicationWatcher:
         self._failed: str | None = None
         self.last_result: SyncResult | None = None  # for the status file (diagnostics)
         self.last_checked_at: datetime | None = None
+        # The poller AND the uploads importer (confirm_serving) call sync_once.
+        self._sync_lock = threading.Lock()
 
     @property
     def loaded_version(self) -> str | None:
         return self._loaded
 
     def sync_once(self) -> SyncResult:
+        with self._sync_lock:
+            try:
+                result = self._sync()
+            except OSError as exc:
+                # Transient (e.g. antivirus or a copy holding the file): keep the current
+                # schedule and try again at the next poll. Not remembered as a bad version.
+                logger.warning(
+                    "Publication check could not read a file (%s); will retry",
+                    type(exc).__name__,
+                )
+                result = SyncResult.FAILED
+            self.last_result = result
+            self.last_checked_at = datetime.now(UTC)
+            return result
+
+    def serves(self, rows: Iterable[CombinableRow]) -> bool:
+        """True if a lookup of each row's student returns exactly that exam right now."""
         try:
-            result = self._sync()
-        except OSError as exc:
-            # Transient (e.g. antivirus or a copy holding the file): keep the current
-            # schedule and try again at the next poll. Not remembered as a bad version.
-            logger.warning(
-                "Publication check could not read a file (%s); will retry", type(exc).__name__
-            )
-            result = SyncResult.FAILED
-        self.last_result = result
-        self.last_checked_at = datetime.now(UTC)
-        return result
+            for row in rows:
+                record = self._store.lookup(row.student_number)
+                if record is None or row.assignment not in record.assignments:
+                    return False
+        except NoActiveScheduleError:
+            return False
+        return True
+
+    def confirm_serving(
+        self,
+        version_id: str,
+        rows: Iterable[CombinableRow],
+        *,
+        attempts: int = 10,
+        delay: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> tuple[bool, bool]:
+        """After a publication: make the kiosk load it NOW (no waiting for the next poll)
+        and check that its students can really be looked up. Bounded (~5 s by default).
+
+        Returns (loaded, verified). `loaded`: this kiosk serves `version_id` (or a newer
+        publication already replaced it); `verified`: every row is answered by a lookup.
+        """
+        wanted = tuple(rows)
+        for attempt in range(max(attempts, 1)):
+            self.sync_once()
+            if self._loaded == version_id or (self._loaded is not None and self.serves(wanted)):
+                break
+            if attempt + 1 < attempts:
+                sleep(delay)
+        else:
+            return False, False
+        return True, self.serves(wanted)
 
     def _sync(self) -> SyncResult:
         try:

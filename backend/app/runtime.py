@@ -40,6 +40,7 @@ STATUS_INTERVAL = 15.0  # seconds between status-file updates
 # Result"; scripts/windows/diagnose.ps1 explains them.
 EXIT_INVALID_CONFIG = 2
 EXIT_PORT_IN_USE = 3
+EXIT_ALREADY_RUNNING = 0  # our own service already serves the port: nothing to do
 EXIT_ADDRESS_UNAVAILABLE = 4
 # 5 = HTTPS mode with a certificate that is not usable (app.tls).
 
@@ -100,11 +101,15 @@ def check_bindable(
     poll_seconds: float = 5.0,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    already_running: Callable[[], bool] | None = None,
 ) -> int | None:
     """Make sure the server can listen on host:port BEFORE starting it.
 
     Returns None if it can, or an exit code after logging a message staff can act on:
-      * port already in use        -> EXIT_PORT_IN_USE (usually: already running)
+      * port in use by THIS service, which is running normally (``already_running``, e.g.
+        the startup task's periodic restart check) -> EXIT_ALREADY_RUNNING, logged as INFO:
+        a healthy instance is not a failure
+      * port already in use otherwise -> EXIT_PORT_IN_USE
       * address not on this machine -> wait up to ``wait_seconds`` (Wi-Fi still
         connecting), then EXIT_ADDRESS_UNAVAILABLE (the LAN IP changed)
     """
@@ -118,6 +123,9 @@ def check_bindable(
         except OSError as exc:
             code = exc.errno if exc.errno is not None else getattr(exc, "winerror", None)
             if code in _IN_USE:
+                if already_running is not None and already_running():
+                    logger.info("Already running normally on port %d; nothing to start", port)
+                    return EXIT_ALREADY_RUNNING
                 logger.error(
                     "Port %d on %s is already in use. The service is probably already "
                     "running (check with diagnose.ps1); otherwise another program is "
@@ -148,6 +156,22 @@ def check_bindable(
             sleep(poll_seconds)
         finally:
             probe.close()
+
+
+def running_normally(settings: Settings, service: str, port: int) -> bool:
+    """True if <log_dir>/<service>-status.json says this service is running on `port` and
+    was updated recently (it is rewritten every STATUS_INTERVAL seconds while running).
+    Used ONLY when the port is already taken, to tell "already running" from "another
+    program". No process is signalled (on Windows, os.kill would terminate it)."""
+    try:
+        body = json.loads((settings.log_dir / f"{service}-status.json").read_text("utf-8"))
+        updated = datetime.fromisoformat(str(body["updated_at"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    age = (datetime.now(UTC) - updated).total_seconds()
+    return (
+        body.get("state") == "running" and body.get("port") == port and age <= 3 * STATUS_INTERVAL
+    )
 
 
 def _json_value(value: object) -> str:

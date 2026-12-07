@@ -11,7 +11,8 @@
     certificate this laptop trusts, and is plain HTTP refused?
 
     It only READS: backend\.env (non-secret KIOSK_* names), logs\*-status.json, logs\*.log,
-    data\publish\active.json, data\publish\import-ledger.json, listening ports, Task
+    data\publish\active.json, data\publish\import-ledger.json, data\publish\uploads-ledger.json,
+    listening ports, Task
     Scheduler and network settings, the TLS certificate (public part only, via
     python -m app.tls check), and calls /api/health (HTTPS: with full certificate checks).
     It never changes schedules, restarts services, opens firewall ports or changes Windows settings. It prints no
@@ -173,6 +174,17 @@ foreach ($c in $checks) {
             }
             if ($st.frontend_build_found) { Report OK "Student web pages found." } else { Report FAIL "Student web pages missing ($($st.frontend_dist)): run 'npm run build' in frontend\." }
             if ($st.schedule_override) { Report FAIL "Kiosk is using the KIOSK_SCHEDULE_PATH development override." }
+            if (-not ($st.PSObject.Properties.Name -contains 'uploads_importer_enabled')) {
+                Report WARN "The running kiosk is an older version without the uploads folder. Run Stop-TestCentre.cmd, then Start-TestCentre.cmd."
+            } elseif (-not $st.uploads_importer_enabled) {
+                Report WARN "Uploads folder importing is turned OFF (KIOSK_UPLOADS_AUTO_IMPORT=false)."
+            } elseif ($st.state -eq 'running') {
+                $scan = To-Local $st.uploads_last_scan_at
+                if (-not $st.uploads_importer_running) { Report FAIL "Uploads folder importer has stopped. Restart the services." }
+                elseif ($scan -and ((Get-Date) - $scan).TotalSeconds -le 60) { Report OK "Uploads folder importer running (last looked $(Age $scan))." }
+                elseif ($scan) { Report WARN "Uploads folder importer last looked $(Age $scan)." }
+                if ($st.uploads_last_scan_error) { Report WARN "Last uploads scan failed ($($st.uploads_last_scan_error)); see logs\kiosk.log." }
+            }
         } else {
             if ($st.portal_build_found) { Report OK "Staff portal pages found." } else { Report FAIL "Staff portal pages missing: run 'npm run build' in staff-portal\." }
             if (-not $st.importer_enabled) {
@@ -249,7 +261,40 @@ if (Test-Path -LiteralPath $datedDir) {
 Write-Host ""
 
 # ------------------------------------------------------------------ imports
-Write-Host "Excel imports" -ForegroundColor Cyan
+Write-Host "Excel imports: uploads folder (data\uploads)" -ForegroundColor Cyan
+$UploadMeaning = @{
+    detected              = 'found; waiting for the copy to finish'
+    waiting               = 'waiting: still being copied or open in Excel'
+    processing            = 'being imported'
+    retrying              = 'temporary file-access problem; retried automatically'
+    published             = 'imported for its day, loaded and verified by the kiosk'
+    published_unconfirmed = 'published, but the kiosk has NOT confirmed it yet'
+    no_new_records        = 'already imported (nothing new)'
+    conflict              = 'REJECTED: conflicts with records already published; nothing changed'
+    rejected              = 'REJECTED: the workbook cannot be used; nothing changed'
+    failed                = 'FAILED: needs attention (see data\uploads\IMPORT-STATUS.txt)'
+}
+$uploadsLedger = Read-Json (Join-Path $config.DataDir 'publish\uploads-ledger.json')
+if ($uploadsLedger -eq 'damaged') {
+    Report FAIL "The uploads record (data\publish\uploads-ledger.json) is unreadable. Imports continue, but workbooks still in data\uploads may be imported again for today: ask IT (docs/publishing.md)."
+} elseif ($null -eq $uploadsLedger -or $null -eq $uploadsLedger.entries) {
+    Report INFO "No workbooks have been copied into data\uploads yet."
+} else {
+    $recent = @($uploadsLedger.entries.PSObject.Properties | ForEach-Object { $_.Value } |
+        Where-Object { -not $_.missing } | Sort-Object { $_.at } -Descending | Select-Object -First 10)
+    foreach ($u in $recent) {
+        $meaning = $UploadMeaning[$u.status]; if (-not $meaning) { $meaning = $u.status }
+        $level = switch ($u.status) {
+            { $_ -in 'published', 'no_new_records' } { 'OK' }
+            { $_ -in 'conflict', 'rejected', 'failed' } { 'FAIL' }
+            { $_ -in 'waiting', 'retrying', 'published_unconfirmed' } { 'WARN' }
+            default { 'INFO' }
+        }
+        Report $level "$($u.file) (exam day $($u.exam_date)) $(Age (To-Local $u.at)) - $meaning [$($u.detail)]"
+    }
+}
+Write-Host ""
+Write-Host "Excel imports: incoming folder (advanced: drafts and dated folders)" -ForegroundColor Cyan
 $ledger = Read-Json (Join-Path $config.DataDir 'publish\import-ledger.json')
 if ($ledger -eq 'damaged') {
     Report WARN "The import record is unreadable (imports still work; it is rebuilt)."

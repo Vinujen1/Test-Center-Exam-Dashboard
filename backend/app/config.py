@@ -237,6 +237,13 @@ class Settings(BaseSettings):
     # authorised Test Centre staff, and the institution has approved the workflow.
     # Files directly in data/incoming/ always stay on the Admin-approved draft workflow.
     auto_import_dated_folders: bool = False
+    # THE DAY-TO-DAY WORKFLOW (docs/publishing.md, "The uploads folder"). ON by default.
+    # The KIOSK watches data/uploads/: each new workbook is validated, combined into
+    # TODAY's schedule (local date) and published at once, with the same rules as the
+    # dated folders; the kiosk then confirms it serves the new students. Restrict write
+    # access to data/uploads to authorised Test Centre staff (docs/windows-deployment.md).
+    # Turn off (false) to go back to the Admin-approved workflow only.
+    uploads_auto_import: bool = True
     import_settle_seconds: float = Field(default=3.0, ge=0, le=300)
     # A draft with fewer exam entries than (1 - ratio) x the active schedule's is flagged and
     # needs explicit acknowledgement to publish (protects against a half-copied export).

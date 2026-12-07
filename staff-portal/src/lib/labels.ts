@@ -67,9 +67,20 @@ export const IMPORT_STATUS: Record<string, { label: string; tone: "ok" | "warn" 
     conflict: { label: "Rejected: conflict", tone: "bad" },
     past_date: { label: "Rejected: date has passed", tone: "bad" },
     rejected: { label: "Rejected: file cannot be used", tone: "bad" },
+    // The uploads folder (data/uploads: imported for today by the Student Dashboard):
+    detected: { label: "Found: copy finishing", tone: "info" },
+    waiting: { label: "Waiting: file in use", tone: "warn" },
+    processing: { label: "Importing", tone: "info" },
+    retrying: { label: "Retrying automatically", tone: "warn" },
+    published_unconfirmed: { label: "Published: kiosk not confirmed yet", tone: "warn" },
+    failed: { label: "Failed: needs attention", tone: "bad" },
   };
 
 export const IMPORT_DETAIL: Record<string, string> = {
+  recovered: "Finished after an interruption (for example a restart)",
+  file_in_use: "Still being copied, or open in another program",
+  file_in_use_long: "Open in another program for over 2 minutes: close it in Excel",
+  not_imported_before_day_ended: "Added on an earlier day and not imported that day",
   validated: "Checked: ready for review",
   rejected: "Checked: this file cannot be used",
   file_too_large: "File is larger than 10 MB",
@@ -88,6 +99,7 @@ const COUNT_WORDS: Record<string, [string, string]> = {
   overlapping_exam: ["record overlaps another exam", "records overlap another exam"],
   conflicting_records: ["conflicting record in the file", "conflicting records in the file"],
   overlapping_exams: ["overlapping exam in the file", "overlapping exams in the file"],
+  removed_record: ["record left out of a corrected file", "records left out of a corrected file"],
 };
 
 /**

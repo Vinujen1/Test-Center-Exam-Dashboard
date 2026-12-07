@@ -24,8 +24,9 @@ practice (synthetic) schedules provided, never real student lists.**
       exam appears. Press "Done"/wait for the screen to clear afterwards.
 
 **During the day**
-- [ ] After adding an Excel file, wait about 10 seconds, then check it in the Staff Portal
-      (**Validation results** > *Incoming folder activity*).
+- [ ] Copy each new Excel file into the **uploads** folder (section 3). Wait about 10
+      seconds, then open **IMPORT-STATUS.txt** in the same folder: the file should say
+      **"OK - imported for <today>"**.
 
 **End of day**
 - [ ] Nothing is required. Leave the laptop on and plugged in, or shut it down normally.
@@ -47,23 +48,38 @@ double-click **Check-Status**. If it says the services are not running, double-c
    Open Safari, tap the dashboard bookmark (the iPad address above).
 3. Enter the practice student number. If the exam appears on **both** iPads, both are connected.
 
-## 3. Adding an exam Excel file with File Explorer
+## 3. Adding an exam Excel file (the uploads folder)
 
-1. Open File Explorer and go to the **incoming** folder (shortcut provided by IT:
-   `...\data\incoming`).
-2. Open (or create) the folder named with the **exam date**: `YYYY-MM-DD`, for example
-   `2026-12-10`. Type it exactly: year-month-day with dashes.
-3. **Copy** the `.xlsx` file into that dated folder.
-4. Within about 10 seconds:
-   - folder date **today** -> it goes **live** on the iPads automatically;
-   - folder date **in the future** -> it is stored and goes live at midnight of that day;
-   - folder date **in the past** -> it is refused.
-5. Several files for the same day are **added together**. A file that **contradicts** what is
-   already there (same student and course, different room or time) is **rejected as a whole**
-   and nothing changes; see section 6.
+This is all you need to do each day. No dates to type, no portal, no restart.
 
-Files copied directly into `incoming` (not into a dated folder) are **not** published: they
-wait as drafts for an Admin (section 4).
+1. Open File Explorer and go to the **uploads** folder (shortcut provided by IT:
+   `...\data\uploads`).
+2. **Copy** today's `.xlsx` file(s) into it. Several files are fine, at once or during the day.
+3. Wait about **10 seconds**, then open **IMPORT-STATUS.txt** in the same folder (it is
+   written by the system; do not edit it). For each file it says, in plain words:
+   - **OK - imported for <today> and live** -> students can search for it now (the system
+     already searched for every student in the file to check);
+   - **Already imported** -> those records were already there; nothing changed;
+   - **REJECTED** -> nothing changed; the reason is given (see section 7);
+   - **Waiting / ACTION NEEDED: ... open in another program** -> close the file in Excel;
+     it is then imported by itself.
+4. Check on an iPad with one student number from the new file (or the practice number).
+
+Good to know:
+- Files are always added to **today's** schedule (this computer's date). The file name
+  does not matter and is never used as a date.
+- Yesterday's files can stay in the folder: they are **not** added to today, and
+  yesterday's students disappear from the iPads at midnight by themselves.
+- Removing a file from the folder does **not** remove its students. Corrections: section 6.
+- A file that **contradicts** what is already published (same student and course, different
+  room or time) is **rejected as a whole** and nothing changes.
+- Only copy files **for today**. A file prepared for a later day must not go into
+  `uploads` (it would be added to today): use a dated folder (below) or wait until that day.
+
+**Advanced: preparing a future day.** Copy the file into
+`...\data\incoming\YYYY-MM-DD` (the exam date, for example `2026-12-10`) instead. It is
+stored and goes live on that day (only when IT has turned on dated folders). Files copied
+directly into `incoming` wait as drafts for an Admin (section 4).
 
 ## 4. Uploading through the Staff Portal
 
@@ -79,18 +95,23 @@ wait as drafts for an Admin (section 4).
 - **Check-Status** > *Live schedule*: "Exam date ... = today: students are being served".
 - Best check: look up the practice student number on an iPad.
 
-## 6. Correcting an incorrect schedule
+## 6. Correcting a schedule
 
-Nothing is ever deleted; every published version can be restored.
+Nothing is ever deleted; every published version can be restored. The uploads folder only
+**adds** students: it never changes or removes a record that is already live, so a
+corrected copy of a file is **rejected** ("REJECTED - ... changes an exam already
+published"). Corrections are made by a **manager (Admin)** in the Staff Portal:
 
-- **A wrong file went live** (wrong day, wrong file): an **Admin** opens **Version history**,
-  picks the last good version and chooses **Roll back**. The iPads follow within seconds.
-- **One record is wrong** (room or time): the automatic folder will **not** overwrite an
-  existing record (it rejects the corrected file as a "conflict"). An Admin either
-  1. rolls back to the version **before** the wrong file, then you copy the **corrected** file
-     into the dated folder again, or
-  2. uploads one **complete, corrected** schedule for the day (section 4) and publishes it.
-     After this, add further changes for that day through the Staff Portal too.
+- **A wrong file went live** (wrong day, wrong file): **Version history** > the version
+  **before** the wrong file > **Roll back**, with a reason. The iPads follow within seconds.
+  Then delete the wrong file from the uploads folder (it is not imported again anyway).
+- **One record is wrong** (room or time) or a student must be removed:
+  1. **Dashboard** > **Download current Excel**;
+  2. correct the record in Excel and save;
+  3. **Upload Excel** > read the validation report > **Publish** with a reason.
+  Files copied into the uploads folder later the same day are **added** to this corrected
+  schedule.
+- After a correction, check the student on an iPad.
 - If unsure, do not keep copying files: contact the system owner (section 12).
 
 ## 7. Recognising import errors
@@ -106,7 +127,26 @@ Staff Portal > **Validation results** > *Incoming folder activity* shows each fi
 | Rejected: date has passed | Folder date is in the past | Use the correct date folder |
 | Import failed | Unexpected problem; retried automatically every 5 minutes | If still failing after 15 minutes, run Check-Status and contact support |
 
-**Check-Status** also shows "MOST RECENT import failed" in red with the reason.
+Files from the **uploads** folder appear there as `uploads\<name>` and are explained in
+**IMPORT-STATUS.txt** in the uploads folder:
+
+| IMPORT-STATUS.txt says | What to do |
+|---|---|
+| OK - imported for <date> and live | Nothing |
+| Already imported | Nothing |
+| Found / Waiting: still being copied | Wait a few seconds |
+| ACTION NEEDED: open in another program | Close the workbook in Excel |
+| Trying again automatically | Wait; Windows was busy with the file |
+| Published, but not confirmed yet | Wait 1 minute; if it stays, run Check-Status |
+| REJECTED - changes an exam already published / overlaps / leaves out | Nothing changed. A manager corrects it (section 6) |
+| REJECTED - not a usable workbook (headings, damaged, not .xlsx) | Re-export from the source system and copy it in again |
+| NOT IMPORTED - added on an earlier day | If it is for today, save it again (or copy it in under a new name) |
+| FAILED | Run Check-Status; save the workbook again to retry; contact support if it repeats |
+
+File names with long numbers are shown as `[number]` (a name can contain a student number).
+
+**Check-Status** also lists the latest uploads with their result, and shows "MOST RECENT
+import failed" in red for the incoming folder.
 
 ## 8. If the iPads cannot open the dashboard
 

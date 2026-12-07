@@ -27,6 +27,7 @@ from app.runtime import (
     clear_config_error,
     configure_logging,
     report_config_error,
+    running_normally,
     stopped_by_staff,
 )
 
@@ -53,7 +54,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.warning("Microsoft sign-in: %s", note)
     clear_config_error(settings, "staff")
     install_access_log_redaction()
-    problem = check_bindable(STAFF_BIND_HOST, settings.admin_port)
+    problem = check_bindable(
+        STAFF_BIND_HOST,
+        settings.admin_port,
+        already_running=lambda: running_normally(settings, "staff", settings.admin_port),
+    )
     if problem is not None:
         return problem
     logger.info(

@@ -67,6 +67,8 @@ _FILE_CATEGORIES = {
     "import-history.jsonl": "import-history",
     ".publish.lock": "publication-lock",
     ".import.lock": "import-lock",
+    "uploads-ledger.json": "uploads-ledger",
+    "IMPORT-STATUS.txt": "uploads-status",
 }
 _FOLDER_CATEGORIES = {
     "versions": "versions",
@@ -74,6 +76,7 @@ _FOLDER_CATEGORIES = {
     "dated": "dated-head",
     "received": "received",
     "incoming": "incoming",
+    "uploads": "uploads",
 }
 _TMP_NAME = re.compile(r"\.(.+)\.[0-9a-f]{8}\.tmp")  # atomic_write_bytes' temporary file
 _FAILURE_ATTR = "_publishing_file_failure"
